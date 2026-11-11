@@ -6,6 +6,13 @@
 #include "gpu.h"
 #undef RABS
 #define RABS(x) fabs(x)
+#include <stdlib.h>
+/* SINCQED_GPUL1=c: shared-memory carveout percent (0 = largest L1, which holds the local-memory T_[] and
+ * spills; -1 or unset = driver default).  The kernels use no shared memory. */
+static inline void sq_gpu_carveout(const void *fn){
+    const char *e = getenv("SINCQED_GPUL1"); if(!e || atoi(e) < 0) return;
+    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, atoi(e));
+}
 #ifndef SQ_CHUNK
 #define SQ_CHUNK __device__ __noinline__       /* the chunk functions: -DSQ_CHUNK="__device__ __forceinline__" inlines them */
 #endif
@@ -36,6 +43,7 @@ __global__ void __launch_bounds__(SQ_BLOCK, SQ_MINB) gk_##NAME(long n, const sho
 }                                                                                                        \
 static void gl_##NAME(cudaStream_t st, long n, const short *k, const unsigned char *skip,                \
         const double *EX, int K, double H, double *of, double *oab, int cmode, int cst){                 \
+    static int once_; if(!once_){ once_ = 1; sq_gpu_carveout((const void *)gk_##NAME); }                 \
     if(n > 0) gk_##NAME<<<(unsigned)((n + SQ_BLOCK - 1)/SQ_BLOCK), SQ_BLOCK, 0, st>>>(n, k, skip, EX, K, H, of, oab, cmode, cst); \
 }                                                                                                        \
 extern "C" const sq_gpu_t GG_##NAME = {#NAME, D, gl_##NAME};

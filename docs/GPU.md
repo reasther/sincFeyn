@@ -53,6 +53,7 @@ Run-time environment variables:
 - `SINCQED_GPU=0` runs `bin/sincqed-gpu` on the CPU only (identical to `bin/sincqed`). `SINCQED_GPU=d` picks
   device d-1.
 - `SINCQED_DDV=0` uses the scalar double-double fallback.
+- `SINCQED_GPUL1=c` sets the kernels' shared-memory carveout to c percent. The kernels use no shared memory, so `0` gives the largest L1 for the local-memory `T_[]` array and spills. Unset: the driver default.
 - `SINCQED_GPUCELLS=0` makes the last level's children on the host (the node path), as a check.
 - `SINCQED_TIMING=1` prints a per-graph breakdown of host time.
 - `SINCQED_DDSLACK` and the other `SINCQED_*` settings work as in the CPU build.
