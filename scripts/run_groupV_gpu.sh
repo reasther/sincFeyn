@@ -7,6 +7,9 @@
 # PAR graphs run at the same time (processes sharing the GPU and the cores), longest first, dealt round-robin.
 # Output: OUTDIR/res_<graph>.txt, log_<graph>.log, out_<graph>.txt, and at the end results.txt and sincqed.log.
 # Rerunning resumes: graphs with a result are skipped, a killed graph restarts from its checkpoint.
+# GRAPHS= sets the order (e.g. Laporta set by set).  With PAR>1 a graph at the tight eps (EPS2) runs ALONE, on all
+# the cores (flock -x on OUT/.lock; others take it shared), since two of them can need more than 93 GB together
+# (h1.2 eps 3.7e-13: g4_153 alone peaks at 56 GB).  SOLO=0 turns that off.
 set -u
 H=${H:-1.2} N=${N:-71}
 OUT=${1:-groupV_h$H}
@@ -20,6 +23,8 @@ if [ -z "${OMP_NUM_THREADS:-}" ]; then
     NCPU=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc); OMP_NUM_THREADS=$((NCPU / PAR)); [ "$OMP_NUM_THREADS" -ge 1 ] || OMP_NUM_THREADS=1
     export OMP_NUM_THREADS
 fi
+NALL=${NCPU:-$OMP_NUM_THREADS}
+SOLO=${SOLO:-1}; [ "$PAR" -gt 1 ] && command -v flock >/dev/null 2>&1 || SOLO=0
 # the 70 graphs at the tighter eps (scripts/run_groupV.sh's second list)
 TIGHT=" g4_00 g4_03 g4_22 g4_34 g4_74 g4_75 g4_76 g4_77 g4_78 g4_79 g4_80 g4_82 g4_84 g4_94 g4_95 g4_106 g4_107 g4_118 g4_119 g4_121 g4_134 g4_137 g4_146 g4_148 g4_149 g4_150 g4_151 g4_152 g4_153 g4_154 g4_155 g4_156 g4_162 g4_166 g4_168 g4_170 g4_174 g4_181 g4_183 g4_189 g4_193 g4_195 g4_196 g4_198 g4_199 g4_208 g4_210 g4_211 g4_212 g4_213 g4_214 g4_216 g4_219 g4_222 g4_223 g4_225 g4_226 g4_227 g4_229 g4_230 g4_234 g4_238 g4_256 g4_257 g4_261 g4_262 g4_264 g4_265 g4_267 g4_268 "
 # longest first (their h=1.5 times)
@@ -36,10 +41,16 @@ worker(){
     mkdir -p "$OUT/ckpt$w"
     for g in $GRAPHS; do
         if [ $((i % PAR)) -eq "$w" ] && ! grep -q "^$g " "$OUT/res_$g.txt" 2>/dev/null; then
-            case "$TIGHT " in *" $g "*) e=$EPS2;; *) e=$EPS1;; esac
-            echo "$(date '+%F %T') worker $w: $g eps $e" | tee -a "$OUT/run.txt"
-            SINCQED_RESULTS="$OUT/res_$g.txt" SINCQED_LOG="$OUT/log_$g.log" SINCQED_CKPT_DIR="$OUT/ckpt$w" \
-                /usr/bin/time -v "$BIN" run "$H" "$N" "$e" "$g" > "$OUT/out_$g.txt" 2>&1
+            case "$TIGHT " in *" $g "*) e=$EPS2 lk=-x nt=$NALL;; *) e=$EPS1 lk=-s nt=$OMP_NUM_THREADS;; esac
+            [ "$SOLO" = 1 ] || { lk=; nt=$OMP_NUM_THREADS; }
+            echo "$(date '+%F %T') worker $w: $g eps $e${lk:+ lock $lk} threads $nt" | tee -a "$OUT/run.txt"
+            if [ -n "$lk" ]; then
+                OMP_NUM_THREADS=$nt SINCQED_RESULTS="$OUT/res_$g.txt" SINCQED_LOG="$OUT/log_$g.log" SINCQED_CKPT_DIR="$OUT/ckpt$w" \
+                    flock $lk "$OUT/.lock" /usr/bin/time -v "$BIN" run "$H" "$N" "$e" "$g" > "$OUT/out_$g.txt" 2>&1
+            else
+                SINCQED_RESULTS="$OUT/res_$g.txt" SINCQED_LOG="$OUT/log_$g.log" SINCQED_CKPT_DIR="$OUT/ckpt$w" \
+                    /usr/bin/time -v "$BIN" run "$H" "$N" "$e" "$g" > "$OUT/out_$g.txt" 2>&1
+            fi
         fi
         i=$((i + 1))
     done
