@@ -55,6 +55,7 @@ Run-time environment variables:
 - `SINCQED_DDV=0` uses the scalar double-double fallback.
 - `SINCQED_GPUL1=c` sets the kernels' shared-memory carveout to c percent. The kernels use no shared memory, so `0` gives the largest L1 for the local-memory `T_[]` array and spills. Unset: the driver default.
 - `SINCQED_PSUM=0` sums the last level's blocks serially on one host thread (the behaviour before 2026-11-12). By default they are summed in parallel, in fixed chunks of 16384 points added in chunk order, so the result does not depend on the thread count and differs from the serial pass by rounding only. With the GPU the serial sum was most of the wall time (g4_02 h1.5: 144 of 188 s, GPU ~50% busy).
+- `SINCQED_GPUPRED=0` makes the predictor's children on the host (`prep_cell()`), not on the GPU.
 - `SINCQED_GPUCELLS=0` makes the last level's children on the host (the node path), as a check.
 - `SINCQED_TIMING=1` prints a per-graph breakdown of host time.
 - `SINCQED_DDSLACK` and the other `SINCQED_*` settings work as in the CPU build.
@@ -143,6 +144,20 @@ make GPU=1 -j2 CLASSES="g2 g5" QOPT=O0          # g5 kernels from kernels-ext/g5
 SINCQED_GPU=1 bin/sincqed-gpu run 2.4 41 1e-5 0 g5_3086
 ```
 
+
+### The predictor on the GPU (`gpu_submit_pred()` in `driver/gpu.cu`)
+
+With `SINCQED_PREDICT` the last level used to make each cell's 2^D children on the host (`prep_cell()`: 2^D
+hash lookups of the 2h values, a subset-sum transform, the tests), and only the kept fifth or so went to the
+GPU; the host could not keep up (g4_184 h1.5: 3.3e7 evaluations/s against 1.5e8 without the predictor).
+Now, for D <= 10, the 2h hash table goes to the device once per level and only the cells go per block:
+`pg_select` (one thread block per cell, one thread per child) does `prep_cell()`'s lookups, transform,
+box, symmetry and prediction tests and shadow tiers in the same order; `pg_compact` lists the kept
+children in prep()'s order; the graph kernel evaluates them (`cmode` 2). The host gets back the values,
+indices, tiers and orbit sizes, and sums them as before. `SINCQED_GPUPRED=0` uses the host path. The
+table needs `VCAP` x 16 bytes of device memory (printed in the log); without room the host path is used.
+Checked with a CPU stand-in for `gpu.cu` that does the same steps: values, evaluation and skip counts
+identical to the host path (g3_00, g3_20 with the fold, g3_09 with 4875 fallback points; ABCHECK, PSUM=0).
 
 ### Symmetry fold
 

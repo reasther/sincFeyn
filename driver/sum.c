@@ -93,7 +93,8 @@ static void pch_combine(long nch, ksum_t *bs, ksum_t *b1, ksum_t *b2, double *a,
 }
 static double PRED = -1; long PSKIP = 0; static int PDIAG = -1; static double PDS, PDA, PDN, *ST;
 /* the 2h values: open addressing on 16-byte slots, so a lookup touches one cache line */
-typedef struct { unsigned long long k; float v; unsigned char t; } vslot_t;   /* t: shadow tier up to which the point is evaluated */
+typedef struct { unsigned long long k; float v; unsigned char t; } vslot_t;   /* t: shadow tier up to which the point is evaluated; gpu.cu's pslot_t is the same */
+typedef char vslot_is_16_bytes[sizeof(vslot_t) == 16 ? 1 : -1];   /* gpu.cu relies on it */
 static vslot_t *VS; static long VCAP, VN;
 static unsigned long long vhash(const int *k){
     unsigned long long y = 0x9E3779B97F4A7C15ULL;
@@ -454,6 +455,7 @@ static void prep(blk_t *bk, scratch_t *S, const vec_t *cur, long c0, long B, int
 }
 
 #ifdef SQ_GPU
+#include "gpu.h"
 /* The last level on the plain grid (no predictor, dump or histogram) with the GPU: a cell's children are
  * just its 2^D corners k - st b, so only the cells go to the GPU, which makes the children itself
  * (gpu_submit_cells), instead of 2^D 48-byte nodes per cell made, packed and copied on the host.  The
@@ -461,6 +463,9 @@ static void prep(blk_t *bk, scratch_t *S, const vec_t *cur, long c0, long B, int
  * sums are the same.  prepcells() fills bk with the cells c0..: coordinates, skip flag, shadow tier. */
 void eval_gpu_submit_cells(int slot, long nc, const int (*cells)[MAXD], const unsigned char *skip, int st);
 void eval_gpu_finish_cells(int slot, long nc, const int (*cells)[MAXD], const unsigned char *skip, int st, double *out, long *nq, double *unres);
+void eval_gpu_submit_pred(int slot, long nc, const int (*cells)[MAXD], const unsigned char *skip, const unsigned char *tp, int st, double thr, double pred, int esok);
+long eval_gpu_finish_pred(int slot, const int (*cells)[MAXD], const unsigned char *skip, int st, double *out,
+                          const unsigned **ixp, const unsigned char **te, const unsigned char **mw, long *nskip, long *nq, double *unres);
 static void prepcells(blk_t *bk, const vec_t *cur, long c0, long B){
     long c1 = c0 + B < cur->n ? c0 + B : cur->n;
     #pragma omp parallel for schedule(static)
@@ -673,11 +678,18 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
 #ifdef SQ_GPU
         static int CELLS = -1; if(CELLS < 0){ const char *e = getenv("SINCQED_GPUCELLS"); CELLS = !(e && !strcmp(e, "0")); }
         int fastc = CELLS && USEGPU && last && PRED <= 0 && !DUMPF && HON <= 0 && !SYMON;   /* children made on the GPU (prepcells; not with the symmetry fold, which prep() applies); SINCQED_GPUCELLS=0: off */
-        #define PREP(b_, c0_) do{ if(fastc) prepcells(b_, &C.cur, c0_, B); else prep(b_, &SC, &C.cur, c0_, B, last, st_, thr); }while(0)
-        #define SUBMIT(s_, b_) do{ if(fastc) eval_gpu_submit_cells(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk, st_); \
+        /* the predictor on the GPU (SINCQED_GPUPRED=0: on the host, prep_cell): the cells go to the GPU, which makes,
+         * predicts, compacts and evaluates their children (gpu_submit_pred); D <= 10 */
+        static int GPRED = -1; if(GPRED < 0){ const char *e = getenv("SINCQED_GPUPRED"); GPRED = !(e && !strcmp(e, "0")); }
+        int fastp = GPRED && USEGPU && last && PRED > 0 && VN > 0 && !DUMPF && HON <= 0 && PDIAG <= 0 && DIM <= 10;
+        if(fastp){ fastp = gpu_pred_upload(VS, VCAP, SYMON ? SYNG : 1, &SYG[0][0], MAXD);
+            if(C.next == 0) say("# %s: predictor on the GPU %s (2h table %.2f GB)\n", g->name, fastp ? "on" : "off: no room", VCAP*16e-9); }
+        #define PREP(b_, c0_) do{ if(fastc || fastp) prepcells(b_, &C.cur, c0_, B); else prep(b_, &SC, &C.cur, c0_, B, last, st_, thr); }while(0)
+        #define SUBMIT(s_, b_) do{ if(fastp) eval_gpu_submit_pred(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk, (b_)->te, st_, thr, PRED, ESOK); \
+                                   else if(fastc) eval_gpu_submit_cells(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk, st_); \
                                    else eval_gpu_submit(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk); }while(0)
 #else
-        int fastc = 0;
+        int fastc = 0, fastp = 0; (void)fastp;
         #define PREP(b_, c0_) prep(b_, &SC, &C.cur, c0_, B, last, st_, thr)
         #define SUBMIT(s_, b_) ((void)0)
 #endif
@@ -698,7 +710,26 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
             double tq3 = wtime(); TQ[0] += tq3 - tq2;
             int (*pk)[MAXD] = bk->k; unsigned char *psk = bk->sk, *pfl = bk->fl, *pte = bk->te, *pnr = bk->nr; double *pv = bk->v;
 #ifdef SQ_GPU
-            if(fastc){                                        /* n cells; their children in prep() order */
+            if(fastp){                                        /* n cells; their kept children, compacted in prep() order */
+                const unsigned *ix; const unsigned char *qte, *qmw; long nsk = 0;
+                long np = eval_gpu_finish_pred(sl, (const int(*)[MAXD])pk, psk, st_, pv, &ix, &qte, &qmw, &nsk, &C.q, &C.u);
+                PSKIP += nsk;
+                double tq4 = wtime(); ksum_t bs = {0, 0}, b1 = {0, 0}, b2 = {0, 0};
+                long nch = PSUM ? (np + PSCH - 1)/PSCH : (np > 0); long chl = PSUM ? PSCH : np; pch_reserve(nch > 0 ? nch : 1);
+                #pragma omp parallel for schedule(dynamic,1) if(PSUM)
+                for(long hc = 0; hc < nch; hc++){             /* fixed chunks; PSUM=0: one chunk, the serial pass */
+                    pchunk_t P = {{0, 0}, {0, 0}, {0, 0}, 0, 0}; long i1 = (hc + 1)*chl < np ? (hc + 1)*chl : np;
+                    for(long i = hc*chl; i < i1; i++){
+                        double v = pv[i], mw = qmw[i]; int te = qte[i];
+                        kadd(&P.s, mw*v*pw); P.a += mw*fabs(v); P.k += psk[ix[i] >> DIM];
+                        if(te >= 1) kadd(&P.t1, mw*v*pw); if(te >= 2) kadd(&P.t2, mw*v*pw);
+                    }
+                    PCH[hc] = P;
+                }
+                pch_combine(nch, &bs, &b1, &b2, &C.a, &ABSKIPPED);
+                kblock(&C.s, &bs, &b1, &b2);
+                n = np; TQ[2] += tq4 - tq3; tq3 = tq4;
+            } else if(fastc){                                 /* n cells; their children in prep() order */
                 eval_gpu_finish_cells(sl, n, (const int(*)[MAXD])pk, psk, st_, pv, &C.q, &C.u);
                 double tq4 = wtime(); long nv = 0; ksum_t bs = {0, 0}, b1 = {0, 0}, b2 = {0, 0};
                 if(PSUM){                                     /* fixed chunks of cells, in parallel; then in chunk order */
