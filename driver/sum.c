@@ -568,8 +568,8 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
       int off = e && (!strcmp(e, "0") || !strcmp(e, "off")), manual = e && *e && !off && strcmp(e, "auto");
       char desc[1024] = ""; double worst = 0;
       if(off) ;
-      else if(USEGPU || (PRED > 0 && PDIAG) || DUMPF || HON > 0){
-          if(manual) say("# %s: SINCQED_SYM ignored (not with the GPU, SINCQED_PREDDIAG, SINCQED_DUMP or SINCQED_HIST)\n", g->name);
+      else if((PRED > 0 && PDIAG) || DUMPF || HON > 0){
+          if(manual) say("# %s: SINCQED_SYM ignored (not with SINCQED_PREDDIAG, SINCQED_DUMP or SINCQED_HIST)\n", g->name);
       } else if(manual){                                 /* involutions, separated by ';' */
           const char *q = e; char *r;
           while(*q){
@@ -661,7 +661,7 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
         int sl = 0;
 #ifdef SQ_GPU
         static int CELLS = -1; if(CELLS < 0){ const char *e = getenv("SINCQED_GPUCELLS"); CELLS = !(e && !strcmp(e, "0")); }
-        int fastc = CELLS && USEGPU && last && PRED <= 0 && !DUMPF && HON <= 0;   /* children made on the GPU (prepcells); SINCQED_GPUCELLS=0: off */
+        int fastc = CELLS && USEGPU && last && PRED <= 0 && !DUMPF && HON <= 0 && !SYMON;   /* children made on the GPU (prepcells; not with the symmetry fold, which prep() applies); SINCQED_GPUCELLS=0: off */
         #define PREP(b_, c0_) do{ if(fastc) prepcells(b_, &C.cur, c0_, B); else prep(b_, &SC, &C.cur, c0_, B, last, st_, thr); }while(0)
         #define SUBMIT(s_, b_) do{ if(fastc) eval_gpu_submit_cells(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk, st_); \
                                    else eval_gpu_submit(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk); }while(0)

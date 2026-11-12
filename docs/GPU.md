@@ -143,6 +143,14 @@ SINCQED_GPU=1 bin/sincqed-gpu run 2.4 41 1e-5 0 g5_3086
 ```
 
 
+### Symmetry fold
+
+The symmetry fold (`SINCQED_SYM`, see `driver/sum.c`) works with the GPU too: `prep()` makes only the
+canonical point of each orbit, and the sum weights it by the orbit size, as in the CPU build. A graph with a
+fold of order 2 (37 of the 269 g4 graphs) does half the evaluations. With the fold on, the last level makes
+its children on the host (`prep()`), not on the GPU (`prepcells()`, below). Checked with a CPU stand-in for
+`gpu.cu`: same values and evaluation counts as the CPU build on g3_20 with and without the predictor.
+
 ### Children made on the GPU at the last level (`prepcells()` in `driver/sum.c`)
 
 On the plain grid (no predictor, dump or histogram), a cell's children at the last level are its 2^D corners
