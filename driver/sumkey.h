@@ -23,31 +23,49 @@ static int SFX(dilate)(vec_t *cur, int st){
     if(!W) return 0;
     if(n0 == 0 || getenv("SINCQED_OLDDILATE")){ dilate_old(cur, st); return 1; }
     long cap = 1 << 20; while(cap < 4*n0) cap <<= 1;
+    double td0 = wtime();
     KS *HK; unsigned char *SK, *TR; long cnt;
     for(;;){
         HK = (KS*)calloc(cap, sizeof(KS)); SK = (unsigned char*)malloc(cap); TR = (unsigned char*)calloc(cap, 1);
         memset(SK, 1, cap); cnt = 0; int full = 0; long lim = cap/4*3, mask = cap - 1;
-        #pragma omp parallel for schedule(dynamic,4096)
-        for(long q = 0; q < n0; q++){
+        /* each point's 2D+1 keys are made and their home slots prefetched before the inserts (the inserts are
+         * cache misses into a table much larger than the caches); new keys are counted per thread and added
+         * to cnt every DLCH points, so the threads do not all hit one counter (the table is the same) */
+        #pragma omp parallel
+        { long lc = 0, np = 0; KT ys[2*MAXD + 1];
+          #pragma omp for schedule(dynamic,4096)
+          for(long q = 0; q < n0; q++){
             if(__atomic_load_n(&full, __ATOMIC_RELAXED)) continue;
             int k0[MAXD]; ptget(&cur->p[q], k0); int fl = DIM < MAXD ? k0[PFLAG] : 0;
             unsigned char sk = (unsigned char)(fl & 1), tr = (unsigned char)(fl >> 1);
             KT y0 = 1; for(int i = 0; i < DIM; i++) y0 = y0*W + (KT)(k0[i]/st + K/st);
+            int ny = 0;
             for(int j = -1; j < DIM; j++) for(int sg = -1; sg <= 1; sg += 2){
                 if(j < 0 && sg > 0) continue;               /* j = -1: the cell itself */
                 KT y = y0;
                 if(j >= 0){ int kk = k0[j] + st*sg; if(kk > K || kk < -K) continue;
                     y = sg > 0 ? y + P[j] : y - P[j]; }
-                long i = SFX(hslot)(HK, mask, y, &cnt);
+                ys[ny++] = y;
+            }
+            for(int a = 0; a < ny; a++){ long h = KHASH(ys[a]) & mask; __builtin_prefetch(&HK[h], 1); __builtin_prefetch(&TR[h], 1); __builtin_prefetch(&SK[h], 1); }
+            for(int a = 0; a < ny; a++){
+                long i = SFX(hslot)(HK, mask, ys[a], &lc);
                 if(!sk) __atomic_store_n(&SK[i], 0, __ATOMIC_RELAXED);
                 unsigned char o = __atomic_load_n(&TR[i], __ATOMIC_RELAXED);
                 while(o < tr && !__atomic_compare_exchange_n(&TR[i], &o, tr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) ;
-                if(__atomic_load_n(&cnt, __ATOMIC_RELAXED) > lim){ __atomic_store_n(&full, 1, __ATOMIC_RELAXED); break; }
             }
+            if(++np == 256){ np = 0;
+                if(__atomic_add_fetch(&cnt, lc, __ATOMIC_RELAXED) > lim) __atomic_store_n(&full, 1, __ATOMIC_RELAXED);
+                lc = 0; }
+          }
+          __atomic_add_fetch(&cnt, lc, __ATOMIC_RELAXED);
         }
+        if(cnt > lim) full = 1;
         if(!full) break;
+        if(getenv("SINCQED_TIMING")) say("# dilate: table of %ld slots full (%ld cells), doubling and redoing the pass\n", cap, n0);
         free(HK); free(SK); free(TR); cap *= 2;      /* rare: more distinct points than 3/4 of the table */
     }
+    double td1 = wtime();
     /* distinct keys, radix-sorted (LSD, 16-bit digits); each thread takes a fixed slice, so the result
      * is the serial one */
     long m = 0, mask = cap - 1; int nt = omp_get_max_threads();
@@ -86,6 +104,7 @@ static int SFX(dilate)(vec_t *cur, int st){
         if(DIM < MAXD){ long s = SFX(hfind)(HK, mask, U[j]); p->k[PFLAG] = SK[s] | (TR[s] << 1); }
     }
     free(U); free(HK); free(SK); free(TR);
+    if(getenv("SINCQED_TIMING")) say("# dilate: %ld cells -> %ld points (table %ld slots): inserts %.1fs, sort+unpack %.1fs\n", n0, m, cap, td1 - td0, wtime() - td1);
     return 1;
 }
 

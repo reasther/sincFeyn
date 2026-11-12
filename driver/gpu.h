@@ -31,6 +31,7 @@ void gpu_submit_pred(int slot, long nc, const int *cells, int stride, const unsi
                      int st, double thr, double pred, int esok);
 void gpu_wait_pred(int slot, long *n, const double **fw, const double **abw, const unsigned **ix,
                    const unsigned char **te, const unsigned char **mw, long *nskip);
+void gpu_pred_timing(double *sel, double *ev, double *sync);   /* SINCQED_TIMING: device s in selection / evaluation, host s waiting; resets */
 #ifdef __cplusplus
 }
 #endif

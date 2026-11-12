@@ -16,6 +16,7 @@ extern "C" const sq_gpu_t *GPU_ALL[];          /* build/gpu/registry.c */
 #define CK(x) do { cudaError_t e_ = (x); if(e_ != cudaSuccess){ fprintf(stderr, "CUDA error %s at %s:%d: %s\n", #x, __FILE__, __LINE__, cudaGetErrorString(e_)); exit(3); } } while(0)
 
 static int ON = -1, DEV = 0, D_, K_; static double H_;
+static double TSEL, TEVAL, TSYNC; static int TIMON = -1;     /* device ms in selection+compaction / evaluation; host s waiting for the selection */
 static const sq_gpu_t *CUR;
 static double *dEX; static long nEX;
 typedef struct {
@@ -24,6 +25,7 @@ typedef struct {
     /* the predictor path (gpu_submit_pred): per cell tier, count, offset; per child flag, orbit size; compacted index, tier, orbit */
     long pcap, pnc; unsigned char *hTp, *dTp, *dFl, *dMw, *hTe, *dTe, *hMo, *dMo; int *dCnt, *hCnt, *dOff, *hOff;
     unsigned *dIx, *hIx; unsigned long long *dNsk, *hNsk;
+    cudaEvent_t t0, t1, t2; int tim;                      /* SINCQED_TIMING: selection and evaluation on the device */
 } slot_t;
 static slot_t SL[2];
 static char INFO[256];
@@ -217,33 +219,42 @@ void gpu_submit_pred(int slot, long nc, const int *cells, int stride, const unsi
     CK(cudaMemcpyAsync(s->dTp, s->hTp, nc, cudaMemcpyHostToDevice, s->st));
     CK(cudaMemsetAsync(s->dNsk, 0, sizeof(unsigned long long), s->st));
     int nt = 1 << D;
+    if(TIMON < 0) TIMON = getenv("SINCQED_TIMING") != NULL;
+    if(TIMON && !s->tim){ CK(cudaEventCreate(&s->t0)); CK(cudaEventCreate(&s->t1)); CK(cudaEventCreate(&s->t2)); s->tim = 1; }
+    if(TIMON) CK(cudaEventRecord(s->t0, s->st));
     pg_select<<<(unsigned)nc, nt, 3*nt*sizeof(double), s->st>>>(s->dK, s->dTp, D, st, K_, thr, pred, esok, NG_, dVS, VSCAP_,
                                                                s->dFl, s->dMw, s->dCnt, s->dNsk);
     CK(cudaGetLastError());
     /* the offsets on the host (nc is a few thousand): this waits for the selection of this block only */
     CK(cudaMemcpyAsync(s->hCnt, s->dCnt, nc*sizeof(int), cudaMemcpyDeviceToHost, s->st));
     CK(cudaMemcpyAsync(s->hNsk, s->dNsk, sizeof(unsigned long long), cudaMemcpyDeviceToHost, s->st));
-    CK(cudaStreamSynchronize(s->st));
+    { double w0 = TIMON ? omp_get_wtime() : 0; CK(cudaStreamSynchronize(s->st)); if(TIMON) TSYNC += omp_get_wtime() - w0; }
     long tot = 0; for(long c = 0; c < nc; c++){ s->hOff[c] = (int)tot; tot += s->hCnt[c]; }
     s->n = tot;
     CK(cudaMemcpyAsync(s->dOff, s->hOff, nc*sizeof(int), cudaMemcpyHostToDevice, s->st));
     pg_compact<<<(unsigned)nc, nt, 0, s->st>>>(D, s->dFl, s->dMw, s->dOff, s->dIx, s->dTe, s->dMo);
     CK(cudaGetLastError());
+    if(TIMON) CK(cudaEventRecord(s->t1, s->st));
     if(tot > 0){
         CUR->launch(s->st, tot, s->dK, s->dS, dEX, K_, H_, s->dF, s->dA, 2, st, s->dIx);
         CK(cudaGetLastError());
+        if(TIMON) CK(cudaEventRecord(s->t2, s->st));
         CK(cudaMemcpyAsync(s->hF, s->dF, tot*sizeof(double), cudaMemcpyDeviceToHost, s->st));
         CK(cudaMemcpyAsync(s->hA, s->dA, tot*sizeof(double), cudaMemcpyDeviceToHost, s->st));
         CK(cudaMemcpyAsync(s->hIx, s->dIx, tot*sizeof(unsigned), cudaMemcpyDeviceToHost, s->st));
         CK(cudaMemcpyAsync(s->hTe, s->dTe, tot, cudaMemcpyDeviceToHost, s->st));
         CK(cudaMemcpyAsync(s->hMo, s->dMo, tot, cudaMemcpyDeviceToHost, s->st));
     }
+    else if(TIMON) CK(cudaEventRecord(s->t2, s->st));
     CK(cudaEventRecord(s->ev, s->st));
 }
 
 void gpu_wait_pred(int slot, long *n, const double **fw, const double **abw, const unsigned **ix,
                    const unsigned char **te, const unsigned char **mw, long *nskip){
     slot_t *s = &SL[slot];
-    if(s->pnc > 0) CK(cudaEventSynchronize(s->ev));
+    if(s->pnc > 0){ CK(cudaEventSynchronize(s->ev));
+        if(TIMON && s->tim){ float a, b; CK(cudaEventElapsedTime(&a, s->t0, s->t1)); CK(cudaEventElapsedTime(&b, s->t1, s->t2)); TSEL += a; TEVAL += b; } }
     *n = s->n; *fw = s->hF; *abw = s->hA; *ix = s->hIx; *te = s->hTe; *mw = s->hMo; *nskip = s->pnc > 0 ? (long)*s->hNsk : 0;
 }
+
+void gpu_pred_timing(double *sel, double *ev, double *sync){ *sel = TSEL*1e-3; *ev = TEVAL*1e-3; *sync = TSYNC; TSEL = TEVAL = TSYNC = 0; }
