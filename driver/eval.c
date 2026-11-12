@@ -111,8 +111,9 @@ void eval_gpu_submit(int slot, long n, const int (*k)[MAXD], const unsigned char
 /* the double-double fallback for nodes FB[0..nf-1] of a batch, at coordinates KF[j]: results into out[FB[j]].
  * SIMD double-double (ddvk.h): FQV->w points per call, groups spread over the cores; else one at a time
  * (the fallback points are often clustered, so one point or group per thread at a time) */
+double TFALLB; long NFALLB;                     /* GPU path: host seconds in fallback() and its points (SINCQED_TIMING) */
 static void fallback(long nf, const long *FB, const int (*KF)[MAXD], double *out, long *nq, double *unres){
-    long q = 0, nd = 0; double u = 0;
+    long q = 0, nd = 0; double u = 0, t0 = nf ? wtime() : 0; NFALLB += nf;
 #ifdef SQ_DDV
     if(nf && FQV){
         int W = FQV->w; long ng = (nf + W - 1)/W;
@@ -134,6 +135,7 @@ static void fallback(long nf, const long *FB, const int (*KF)[MAXD], double *out
         out[FB[j]] = qvalue((double)vq, (double)abq, w, &u, &nd);
     }
     *nq += q; *unres += u; UNRESDROP += nd;
+    if(t0) TFALLB += wtime() - t0;
 }
 static long *FB, fcap; static int (*KF)[MAXD]; static long kfcap;
 static void fbgrow(long n){ if(n > fcap){ free(FB); fcap = n; FB = (long*)malloc(fcap*sizeof(long)); } }
