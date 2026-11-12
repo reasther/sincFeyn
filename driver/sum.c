@@ -80,6 +80,17 @@ static void kblock(double *s, const ksum_t *bs, const ksum_t *b1, const ksum_t *
     t.s = ES2; t.c = KC[2]; kadd(&t, kval(b2)); ES2 = t.s; KC[2] = t.c;
 }
 #define TIER(f, t) (((f) >= 10*(t)) + ((f) >= 100*(t)))
+/* SINCQED_PSUM (default on): the last level's block sums in parallel.  The block is cut into fixed chunks
+ * (PSCH points, or PSCH >> D cells), each summed compensated in order, and the chunk sums are added
+ * compensated in chunk order: the result does not depend on the number of threads.  It differs from the
+ * serial pass (SINCQED_PSUM=0) by rounding only.  With the GPU the serial sum was most of the wall time. */
+static int PSUM = -1; static const long PSCH = 1L << 14;
+typedef struct { ksum_t s, t1, t2; double a; long k; } pchunk_t;
+static pchunk_t *PCH; static long PCHCAP;
+static void pch_reserve(long n){ if(n > PCHCAP){ free(PCH); PCHCAP = n; PCH = (pchunk_t*)malloc(n*sizeof *PCH); } }
+static void pch_combine(long nch, ksum_t *bs, ksum_t *b1, ksum_t *b2, double *a, long *absk){
+    for(long c = 0; c < nch; c++){ kadd(bs, kval(&PCH[c].s)); kadd(b1, kval(&PCH[c].t1)); kadd(b2, kval(&PCH[c].t2)); *a += PCH[c].a; *absk += PCH[c].k; }
+}
 static double PRED = -1; long PSKIP = 0; static int PDIAG = -1; static double PDS, PDA, PDN, *ST;
 /* the 2h values: open addressing on 16-byte slots, so a lookup touches one cache line */
 typedef struct { unsigned long long k; float v; unsigned char t; } vslot_t;   /* t: shadow tier up to which the point is evaluated */
@@ -672,6 +683,7 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
 #endif
         /* On the CPU (SINCQED_OVERLAP, default on) block j+1 is prepared and then evaluated by the other
          * threads while this thread sums block j, the same way: the sums are the same as a serial pass. */
+        if(PSUM < 0){ const char *e = getenv("SINCQED_PSUM"); PSUM = !(e && !strcmp(e, "0")); }
         static int OVL = -1; if(OVL < 0){ const char *e = getenv("SINCQED_OVERLAP"); OVL = !(e && !strcmp(e, "0")); }
         int ovl = OVL && !USEGPU, NTH = omp_get_max_threads();
         if(C.next < C.cur.n){ double tq6 = wtime(); PREP(&BL[sl], C.next); TQ[0] += wtime() - tq6;
@@ -689,6 +701,26 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
             if(fastc){                                        /* n cells; their children in prep() order */
                 eval_gpu_finish_cells(sl, n, (const int(*)[MAXD])pk, psk, st_, pv, &C.q, &C.u);
                 double tq4 = wtime(); long nv = 0; ksum_t bs = {0, 0}, b1 = {0, 0}, b2 = {0, 0};
+                if(PSUM){                                     /* fixed chunks of cells, in parallel; then in chunk order */
+                    long cc = PSCH >> DIM; if(cc < 1) cc = 1; long nch = (n + cc - 1)/cc; pch_reserve(nch);
+                    #pragma omp parallel for schedule(dynamic,1) reduction(+:nv)
+                    for(long hc = 0; hc < nch; hc++){
+                        pchunk_t P = {{0, 0}, {0, 0}, {0, 0}, 0, 0}; long c1 = (hc + 1)*cc < n ? (hc + 1)*cc : n;
+                        for(long c = hc*cc; c < c1; c++){
+                            int bad = 0; for(int d = 0; d < DIM; d++) if(pk[c][d] - st_ < -K) bad |= 1 << d;
+                            int ps = psk[c], te = pte[c]; const double *vc = pv + (c << DIM);
+                            for(long b = 0; b < (1L << DIM); b++){
+                                if(b & bad) continue;
+                                double v = vc[b];
+                                kadd(&P.s, v*pw); P.a += fabs(v); P.k += ps;
+                                if(te >= 1) kadd(&P.t1, v*pw); if(te >= 2) kadd(&P.t2, v*pw);
+                                nv++;
+                            }
+                        }
+                        PCH[hc] = P;
+                    }
+                    pch_combine(nch, &bs, &b1, &b2, &C.a, &ABSKIPPED);
+                } else
                 for(long c = 0; c < n; c++){                  /* fixed order: the sums of the loop below */
                     int bad = 0; for(int d = 0; d < DIM; d++) if(pk[c][d] - st_ < -K) bad |= 1 << d;
                     int ps = psk[c], te = pte[c]; const double *vc = pv + (c << DIM);
@@ -721,12 +753,28 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
              * slot, so block j+1 is the same as prep() + eval_batch() make it, and the sums are unchanged.
              * Only thread 0 touches the sums, the predictor hash and the next level; prep_cell reads the
              * hash only at the last level, and only the level before it writes it. */
+            int psum = PSUM && last && !more && !DUMPF && HON <= 0 && PDIAG <= 0;
+            if(psum){                                         /* fixed chunks of points, in parallel; then in chunk order */
+                long nch = (n + PSCH - 1)/PSCH; pch_reserve(nch);
+                #pragma omp parallel for schedule(dynamic,1)
+                for(long hc = 0; hc < nch; hc++){
+                    pchunk_t P = {{0, 0}, {0, 0}, {0, 0}, 0, 0}; long i1 = (hc + 1)*PSCH < n ? (hc + 1)*PSCH : n;
+                    for(long i = hc*PSCH; i < i1; i++){
+                        double v = pv[i], mw = SYMON ? symw(pk[i]) : 1;
+                        kadd(&P.s, mw*v*pw); P.a += mw*fabs(v); P.k += psk[i];
+                        if(pte[i] >= 1) kadd(&P.t1, mw*v*pw); if(pte[i] >= 2) kadd(&P.t2, mw*v*pw);
+                    }
+                    PCH[hc] = P;
+                }
+                pch_combine(nch, &bs, &b1, &b2, &C.a, &ABSKIPPED);
+            }
             long oc0 = bk->c1, onc = more ? (oc0 + B < C.cur.n ? oc0 + B : C.cur.n) - oc0 : 0, onv = 0, osk = 0;
             for(int j = 0; j < 6; j++) OC[j].v = 0;
             #pragma omp parallel if(more)
             {
             int tid = omp_get_thread_num();
             if(tid == 0){
+            if(!psum)
             for(long i = 0; i < n; i++){                      /* fixed order: reproducible sums */
                 double v = pv[i];
                 if(DUMPF && (!last || sampled(pk[i]))) dump(lev, pfl[i] != 0, pk[i], v*pw);

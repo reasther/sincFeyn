@@ -54,6 +54,7 @@ Run-time environment variables:
   device d-1.
 - `SINCQED_DDV=0` uses the scalar double-double fallback.
 - `SINCQED_GPUL1=c` sets the kernels' shared-memory carveout to c percent. The kernels use no shared memory, so `0` gives the largest L1 for the local-memory `T_[]` array and spills. Unset: the driver default.
+- `SINCQED_PSUM=0` sums the last level's blocks serially on one host thread (the behaviour before 2026-11-12). By default they are summed in parallel, in fixed chunks of 16384 points added in chunk order, so the result does not depend on the thread count and differs from the serial pass by rounding only. With the GPU the serial sum was most of the wall time (g4_02 h1.5: 144 of 188 s, GPU ~50% busy).
 - `SINCQED_GPUCELLS=0` makes the last level's children on the host (the node path), as a check.
 - `SINCQED_TIMING=1` prints a per-graph breakdown of host time.
 - `SINCQED_DDSLACK` and the other `SINCQED_*` settings work as in the CPU build.
