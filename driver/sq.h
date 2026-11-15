@@ -87,7 +87,7 @@ typedef struct {                             /* state of hsum between refine blo
     double Slev[16]; int nl;
     res_t R;
     vec_t cur, nxt;
-    /* run state outside the point lists (format SQCK4; older formats are not read) */
+    /* run state outside the point lists (format SQCK6, SQCK7 with MAXD 14: the predictor table's slots changed; older formats are not read) */
     double es[5]; long cnt[3]; int esok;     /* shadow sums ES1 ES2, predictor check PDS PDA PDN; PSKIP ABSKIPPED ABMISS; shadow on */
     void *vs; long vcap, vn; int vsz;        /* the predictor's table of 2h values: vcap slots of vsz bytes */
 } ckpt_t;

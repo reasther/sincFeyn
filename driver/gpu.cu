@@ -114,7 +114,7 @@ static pslot_t *dVS; static long VSCAP_, VSALLOC;
 static __constant__ int cSYG[64*PG_MAXD]; static int NG_ = 1;
 
 int gpu_pred_upload(const void *vs, long vcap, int ng, const int *syg, int nd){
-    if(ON != 1 || !CUR || D_ > 10 || ng > 64 || (vcap & (vcap - 1))) return 0;
+    if(ON != 1 || !CUR || D_ > 10 || ng > 64 || vcap <= 0) return 0;
     if(vcap > VSALLOC){
         if(dVS) CK(cudaFree(dVS)); dVS = NULL; VSALLOC = 0;
         if(cudaMalloc(&dVS, vcap*sizeof(pslot_t)) != cudaSuccess){ cudaGetLastError(); dVS = NULL; return 0; }
@@ -154,8 +154,8 @@ __global__ void pg_select(const short *cells, const unsigned char *tp, int D, in
     __syncthreads();
     int k[PG_MAXD];
     for(int d = 0; d < D; d++) k[d] = kp[d] - (((b >> d) & 1) ? 2*st : 0);
-    unsigned long long y = pg_hash(k, D); long i = (long)(y >> 17) & (vcap - 1); int f = 0; double lv = 0;
-    for(;;){ unsigned long long q = VS[i].k; if(!q) break; if(q == y){ lv = VS[i].v; f = 1 + VS[i].t; break; } i = (i + 1) & (vcap - 1); }
+    unsigned long long y = pg_hash(k, D); long i = (long)__umul64hi(y, (unsigned long long)vcap); int f = 0; double lv = 0;   /* = vpos() in sum.c */
+    for(;;){ unsigned long long q = VS[i].k; if(!q) break; if(q == y){ lv = VS[i].v; f = 1 + VS[i].t; break; } if(++i == vcap) i = 0; }
     double v = f ? exp(lv) : thr;
     s0[b] = v; if(esok){ s1[b] = f >= 2 ? v : 10*thr; s2[b] = f >= 3 ? v : 100*thr; }
     __syncthreads();

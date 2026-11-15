@@ -235,10 +235,15 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
               if(!(dn & 255)) grow_progress(lay, dn, tw0, keep->n, i, fr.n, sk0); }
         }
         ne += fr.n; double te1 = wtime(); TGE += te1 - te0;
-        if(PRED > 0) vreserve(fr.n);
+        int vrec = PRED > 0 && VREC;           /* records now, the table at the end (vbuild) */
+        if(PRED > 0){ if(vrec) rec_reserve(fr.n); else vreserve(fr.n); }
         if(PRED > 0 || HON > 0 || DUMPF){
+            long r0 = RN;
             #pragma omp parallel for schedule(static) if(!HON && !DUMPF)
-            for(long i = 0; i < fr.n; i++){ int k[MAXD]; ptget(&fr.p[i], k); if(PRED > 0) vput_par(k, fabs(v[i]), 0); hadd(lev, v[i]*pw, k); if(DUMPF) dump(lev, 0, k, v[i]*pw); }
+            for(long i = 0; i < fr.n; i++){ int k[MAXD]; ptget(&fr.p[i], k);
+                if(vrec){ RY[r0 + i] = vhash(k); RV[r0 + i] = vlog(fabs(v[i])); } else if(PRED > 0) vput_par(k, fabs(v[i]), 0);
+                hadd(lev, v[i]*pw, k); if(DUMPF) dump(lev, 0, k, v[i]*pw); }
+            if(vrec) RN = r0 + fr.n;
         }
         double tb0 = wtime();
         for(long i = 0; i < fr.n; i++){ kadd(&ks, v[i]*pw); a += fabs(v[i])*pw; }
@@ -413,6 +418,9 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
         vec_t t = fr; fr = nx; nx = t; TGS += wtime() - te1; lay++;
     }
     TGROW = wtime() - tw0; double tt0 = wtime();
+    /* the grow's tables are not needed for the tiers: free them first (they would sit under the tier index and the predictor table) */
+    free(fr.p); free(nx.p); free(HS); for(int l = 0; l < lay && l < nbt; l++) free(BT[l]); free(BT); free(BM); free(pk.p); free(kj); free(own); free(qs);
+    fr.p = nx.p = pk.p = NULL; HS = NULL; BT = NULL; BM = NULL; kj = NULL; own = NULL; qs = NULL;
     BTBOUND = BTUNS*eps_rel*a*pw;     /* a repeated boundary point is below the threshold, so it adds < thr*pw (and is not expanded) */
     /* the running threshold was lower early on: re-apply the final one */
     { double thr = eps_rel*a; long m = 0;
@@ -423,15 +431,16 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
       if(DIM < MAXD && m && store){       /* top = 0 has no refinement to use the tiers */
           /* index of the kept points by packed key (built in parallel), then a serial flood fill that
            * compares 64-bit keys only */
+          if(m >= (long)UINT32_MAX){ fprintf(stderr, "sincqed: %ld kept points at the top level: more than the tier index holds\n", m); exit(2); }
           KT *KY = (KT*)malloc(m*sizeof(KT));
           #pragma omp parallel for schedule(static)
           for(long i = 0; i < m; i++) KY[i] = KEY(keep->p[i].k);
           long hc = 1 << 20; while(hc < 2*m) hc <<= 1; long hm = hc - 1, nidx = 0;
-          KS *HK2 = (KS*)calloc(hc, sizeof(KS)); long *HV = (long*)malloc(hc*sizeof(long));
+          KS *HK2 = (KS*)calloc(hc, sizeof(KS)); unsigned *HV = (unsigned*)malloc(hc*sizeof(unsigned));   /* m < 2^32 (checked below) */
           #pragma omp parallel for schedule(static) reduction(+:nidx)
           for(long i = 0; i < m; i++) HV[SFX(hslot)(HK2, hm, KY[i], &nidx)] = i;
           /* points reached from z = 0 through |f| >= lim, breadth first (the set does not depend on the order) */
-          unsigned char *tr = (unsigned char*)calloc(m, 1); long *cu = (long*)malloc(m*sizeof(long)), *nw = (long*)malloc(m*sizeof(long));
+          unsigned char *tr = (unsigned char*)calloc(m, 1); unsigned *cu = (unsigned*)malloc(m*sizeof(unsigned)), *nw = (unsigned*)malloc(m*sizeof(unsigned));
           for(int t = 1; t <= 2; t++){
               double lim = (t == 1 ? 10 : 100)*thr; long nc = 0;
               for(long i = 0; i < m; i++){ int z = 1; for(int d = 0; d < DIM; d++) if(keep->p[i].k[d]){ z = 0; break; }
@@ -455,12 +464,13 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
                               q = (q + 1) & hm; }
                       }
                   }
-                  long *x = cu; cu = nw; nw = x; nc = nn;
+                  unsigned *x = cu; cu = nw; nw = x; nc = nn;
               }
           }
-          free(KY); free(HK2); free(HV);
+          free(KY); free(HK2); free(HV); free(cu); free(nw); cu = nw = NULL;
           #pragma omp parallel for schedule(static)
           for(long i = 0; i < m; i++) keep->p[i].k[PFLAG] = (keep->p[i].k[PFLAG] & 1) | (tr[i] << 1);
+          if(PRED > 0 && VREC){ double tv0 = wtime(); vbuild(); TGV = wtime() - tv0; }   /* the table, now that the index above is freed */
           if(PRED > 0){                         /* what the eps*10^t grow evaluated: z = 0 and the neighbours of its expanded points */
               int k0[MAXD] = {0}; vraise(k0, 2);
               #pragma omp parallel for schedule(dynamic,4096)
@@ -468,12 +478,13 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
                   int kk[MAXD]; ptget(&keep->p[i], kk); kk[d] += st*sg;
                   if(kk[d] <= K && kk[d] >= -K) vraise(kk, tr[i]); }
           }
-          free(tr); free(cu); free(nw);
+          free(tr);
       }
       keep->n = m; }
+    if(PRED > 0 && VREC && RCAP){ double tv0 = wtime(); vbuild(); TGV = wtime() - tv0; }   /* no tiers (top = 0, or nothing kept) */
     #undef KEY
     #undef SEEN
-    free(kv); free(fr.p); free(nx.p); free(HS); for(int l = 0; l < lay && l < nbt; l++) free(BT[l]); free(BT); free(BM); free(pk.p); free(kj); free(own); free(qs); TGT = wtime() - tt0;
+    free(kv); TGT = wtime() - tt0;
     #undef OW
     *S = kval(&ks); *A = a; *e1 = x1; *e2 = x2; *drop = dr; *nev += ne; *nq += q; *un += u;
     return 1;

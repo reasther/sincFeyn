@@ -44,7 +44,7 @@ static int symorbit(const int *k, int (*o)[MAXD]){    /* the distinct images of 
     }
     return n;
 }
-static double TQ[4], TGROW, TGE, TGS, TGT, TGB[3];              /* SINCQED_TIMING: seconds in the refinement's children / pack / eval / sum steps */
+static double TQ[4], TGROW, TGE, TGS, TGT, TGV, TGB[3];              /* SINCQED_TIMING: seconds in the refinement's children / pack / eval / sum steps */
 static long DONE; static char STAGE[48];
 void progress_start(long done0); void progress_text(const char *stage, const char *text);   /* io.c (not in sq.h: the kernels depend on it) */
 
@@ -96,15 +96,21 @@ static double PRED = -1; long PSKIP = 0; static int PDIAG = -1; static double PD
 typedef struct { unsigned long long k; float v; unsigned char t; } vslot_t;   /* t: shadow tier up to which the point is evaluated; gpu.cu's pslot_t is the same */
 typedef char vslot_is_16_bytes[sizeof(vslot_t) == 16 ? 1 : -1];   /* gpu.cu relies on it */
 static vslot_t *VS; static long VCAP, VN;
+static int VSDEV;       /* the table is on the GPU only (the host copy freed; VCAP, VN still describe it) */
+/* SINCQED_VSEARLY (default on): with the predictor on the GPU and no checkpoints, the table goes to the GPU right
+ * after the top level and the host copy is freed, before the dilation; 0: uploaded at the refinement, host copy kept */
+static int vsearly(void){ static int E = -1; if(E < 0){ const char *e = getenv("SINCQED_VSEARLY"); E = !(e && !strcmp(e, "0")); } return E; }
 static unsigned long long vhash(const int *k){
     unsigned long long y = 0x9E3779B97F4A7C15ULL;
     for(int i = 0; i < DIM; i++){ y ^= (unsigned long long)(unsigned)k[i] + 0x9E3779B97F4A7C15ULL + (y << 6) + (y >> 2); y *= 0xBF58476D1CE4E5B9ULL; }
     return y | 1;
 }
-static inline long vpos(unsigned long long y){ return (long)(y >> 17) & (VCAP - 1); }
+/* slot of hash y in a table of any size VCAP (the high word of y*VCAP; gpu.cu's pg_select uses the same) */
+static inline long vpos(unsigned long long y){ return (long)(((unsigned __int128)y*(unsigned long long)VCAP) >> 64); }
+static inline long vnext(long i){ return ++i == VCAP ? 0 : i; }
 static void vput_h(unsigned long long y, float v, unsigned char t){
     long i = vpos(y);
-    while(VS[i].k && VS[i].k != y) i = (i + 1) & (VCAP - 1);
+    while(VS[i].k && VS[i].k != y) i = vnext(i);
     if(!VS[i].k){ VS[i].k = y; VN++; } VS[i].v = v; VS[i].t = t;
 }
 static void vput(const int *k, double a, int t){
@@ -126,19 +132,52 @@ static void vreserve(long n){
         free(os);
     }
 }
-static void vput_par(const int *k, double a, int t){
-    unsigned long long y = vhash(k); long i = vpos(y);
+static inline float vlog(double a){ return (float)log(a > 1e-300 ? a : 1e-300); }
+static void vput_par_y(unsigned long long y, float lv, int t){
+    long i = vpos(y);
     for(;;){
         unsigned long long c = __atomic_load_n(&VS[i].k, __ATOMIC_RELAXED), z = 0;
         if(c == y) break;
         if(!c && (__atomic_compare_exchange_n(&VS[i].k, &z, y, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || z == y)){ if(!z) __atomic_fetch_add(&VN, 1, __ATOMIC_RELAXED); break; }
-        i = (i + 1) & (VCAP - 1);
+        i = vnext(i);
     }
-    VS[i].v = (float)log(a > 1e-300 ? a : 1e-300); VS[i].t = (unsigned char)t;
+    VS[i].v = lv; VS[i].t = (unsigned char)t;
+}
+static void vput_par(const int *k, double a, int t){ vput_par_y(vhash(k), vlog(a), t); }
+/* The grow's 2h values for the predictor (SINCQED_VSREC, default on): the grow appends (hash, log|f|) records,
+ * 12 bytes a point, and vbuild() makes the table VS once at the end, sized to the count at load SINCQED_VSLOAD
+ * (default 0.5) instead of doubling as it fills (which left it between 1/4 and 1/2 full, and held the old and new
+ * tables at once while rehashing: 48-96 bytes a point at the peak).  The records are inserted from the end in
+ * chunks and the arrays shrunk after each, so records and table never both hold all the points.  The table
+ * gives the same value for every key as before, so the sums are bit-identical. */
+static int VREC = -1; static double VSLOAD = 0.5;
+static unsigned long long *RY; static float *RV; static long RN, RCAP;
+static void rec_reserve(long n){
+    if(RN + n <= RCAP) return;
+    long c = RCAP ? RCAP : 1L << 20; while(c < RN + n) c += c/2;
+    RY = (unsigned long long*)realloc(RY, c*sizeof *RY); RV = (float*)realloc(RV, c*sizeof *RV); RCAP = c;
+    if(!RY || !RV){ fprintf(stderr, "sincqed: out of memory for %ld predictor records\n", c); exit(2); }
+}
+static void rec_free(void){ free(RY); free(RV); RY = NULL; RV = NULL; RN = RCAP = 0; }
+static void vbuild(void){
+    if(!RN){ rec_free(); return; }
+    long cap = (long)ceil(RN/VSLOAD) + 1; if(cap < 1L << 20) cap = 1L << 20;
+    free(VS); VCAP = cap; VN = 0; VS = (vslot_t*)calloc(VCAP, sizeof(vslot_t));
+    if(!VS){ fprintf(stderr, "sincqed: out of memory for the predictor table (%ld slots)\n", VCAP); exit(2); }
+    const long CH = 1L << 26;
+    while(RN > 0){
+        long r0 = RN > CH ? RN - CH : 0;
+        #pragma omp parallel for schedule(static)
+        for(long i = r0; i < RN; i++) vput_par_y(RY[i], RV[i], 0);
+        RN = r0;
+        if(RN){ unsigned long long *y = (unsigned long long*)realloc(RY, RN*sizeof *RY); float *v = (float*)realloc(RV, RN*sizeof *RV);
+                if(y) RY = y; if(v) RV = v; }
+    }
+    rec_free();
 }
 static inline int vget_h(unsigned long long y, double *lv){
     long i = vpos(y);
-    while(VS[i].k){ if(VS[i].k == y){ *lv = VS[i].v; return 1 + VS[i].t; } i = (i + 1) & (VCAP - 1); }
+    while(VS[i].k){ if(VS[i].k == y){ *lv = VS[i].v; return 1 + VS[i].t; } i = vnext(i); }
     return 0;
 }
 static int vget(const int *k, double *lv){ return VCAP ? vget_h(vhash(k), lv) : 0; }
@@ -148,7 +187,7 @@ static void vraise(const int *k, int t){           /* the point is evaluated in 
     while(VS[i].k){ if(VS[i].k == y){ unsigned char o = __atomic_load_n(&VS[i].t, __ATOMIC_RELAXED);
             while(o < t && !__atomic_compare_exchange_n(&VS[i].t, &o, (unsigned char)t, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) ;
             return; }
-        i = (i + 1) & (VCAP - 1); }
+        i = vnext(i); }
 }
 /* SINCQED_DUMP=prefix: every point evaluated at the coarser levels, and a 1-in-SINCQED_DUMPSAMPLE (default 1000)
  * sample of the final level chosen by a hash of k (so the same points in every run), go to <prefix>_<graph>.pts.
@@ -466,6 +505,7 @@ void eval_gpu_finish_cells(int slot, long nc, const int (*cells)[MAXD], const un
 void eval_gpu_submit_pred(int slot, long nc, const int (*cells)[MAXD], const unsigned char *skip, const unsigned char *tp, int st, double thr, double pred, int esok);
 long eval_gpu_finish_pred(int slot, const int (*cells)[MAXD], const unsigned char *skip, int st, double *out,
                           const unsigned **ixp, const unsigned char **te, const unsigned char **mw, long *nskip, long *nq, double *unres);
+static int gpred_on(void){ static int G = -1; if(G < 0){ const char *e = getenv("SINCQED_GPUPRED"); G = !(e && !strcmp(e, "0")); } return G; }
 static void prepcells(blk_t *bk, const vec_t *cur, long c0, long B){
     long c1 = c0 + B < cur->n ? c0 + B : cur->n;
     #pragma omp parallel for schedule(static)
@@ -574,7 +614,11 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
     if(HON < 0){ const char *e = getenv("SINCQED_HIST"); HON = e && *e; }
     memset(HC, 0, sizeof HC); memset(HS_, 0, sizeof HS_); memset(HA, 0, sizeof HA); memset(RC, 0, sizeof RC); memset(RS, 0, sizeof RS); memset(RA, 0, sizeof RA);
     if(PRED < 0){ const char *e = getenv("SINCQED_PREDICT"); PRED = e ? atof(e) : 0; }
-    if(VCAP){ memset(VS, 0, VCAP*sizeof(vslot_t)); VN = 0; } PSKIP = 0; PDS = PDA = PDN = 0;
+    if(VREC < 0){ const char *e = getenv("SINCQED_VSREC"); VREC = !(e && !strcmp(e, "0"));
+        if((e = getenv("SINCQED_VSLOAD"))){ double x = atof(e); if(x >= 0.2 && x <= 0.9) VSLOAD = x; } }
+    if(VSDEV){ VS = NULL; VCAP = VN = 0; VSDEV = 0; }      /* the last graph's table, on the GPU only */
+    else if(VCAP){ memset(VS, 0, VCAP*sizeof(vslot_t)); VN = 0; }
+    rec_free(); PSKIP = 0; PDS = PDA = PDN = 0;
     if(PDIAG < 0){ PDIAG = getenv("SINCQED_PREDDIAG") != NULL; ST = (double*)malloc(sizeof(double) << MAXD); }
     { const char *e = getenv("SINCQED_DUMP"), *d = getenv("SINCQED_DUMPSAMPLE"); if(d && atol(d) > 0) DUMPS = atol(d);
       if(e && *e){ char fn[4096]; snprintf(fn, sizeof fn, "%s_%s.pts", e, g->name); DUMPF = fopen(fn, "wb");
@@ -607,7 +651,7 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
       }
     }
     double t0 = wtime(), tck = t0;
-    memset(TQ, 0, sizeof TQ); TGROW = 0;
+    memset(TQ, 0, sizeof TQ); TGROW = 0; TGV = 0;
     ABSERR = ABSERR0;
     int resumed = ckpt_load(g, h, N, eps, top, &C);
     ES1 = ES2 = 0; KC[0] = KC[1] = KC[2] = 0; ESOK = !resumed && DIM < MAXD && top > 0;   /* the shadow sums are kept by the refinement */
@@ -650,8 +694,14 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
         { double r = e2 > 0 ? e1/e2 : 0; R->trunc = (r > 0 && r < 1) ? e1*r/(1-r) : e1; }
         C.nl = 0; C.Slev[C.nl++] = S;
         double tg1 = wtime();
+#ifdef SQ_GPU
+        /* top = 1: the next level is the last; if its predictor will run on the GPU (the conditions of fastp below),
+         * the table goes there now and the host copy is freed, so it is not held through the dilation */
+        if(top == 1 && VN > 0 && vsearly() && gpred_on() && USEGPU && PRED > 0 && !DUMPF && HON <= 0 && PDIAG <= 0 && DIM <= 10 && CKPT_EVERY <= 0
+           && gpu_pred_upload(VS, VCAP, SYMON ? SYNG : 1, &SYG[0][0], MAXD)){ free(VS); VS = NULL; VSDEV = 1; }
+#endif
         if(top > 0) dilate(&C.cur, 1 << top);    /* add the axis neighbours (for the refinement: none at top = 0) */
-        if(getenv("SINCQED_TIMING")) say("# %s timing: top level %.1fs (grow loop %.1fs: eval %.1fs, bookkeeping %.1fs [sums+kept %.1fs, tables %.1fs, claims %.1fs]; tiers %.1fs), dilate+sort %.1fs\n", g->name, tg1 - tg0, TGROW, TGE, TGS, TGB[0], TGB[1], TGB[2], TGT, wtime() - tg1);
+        if(getenv("SINCQED_TIMING")) say("# %s timing: top level %.1fs (grow loop %.1fs: eval %.1fs, bookkeeping %.1fs [sums+kept %.1fs, tables %.1fs, claims %.1fs]; tiers %.1fs, of which predictor table %.1fs), dilate+sort %.1fs\n", g->name, tg1 - tg0, TGROW, TGE, TGS, TGB[0], TGB[1], TGB[2], TGT, TGV, wtime() - tg1);
         C.R.kept_top = C.cur.n;
         C.lev = top - 1; C.next = 0;
     }
@@ -680,10 +730,13 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
         int fastc = CELLS && USEGPU && last && PRED <= 0 && !DUMPF && HON <= 0 && !SYMON;   /* children made on the GPU (prepcells; not with the symmetry fold, which prep() applies); SINCQED_GPUCELLS=0: off */
         /* the predictor on the GPU (SINCQED_GPUPRED=0: on the host, prep_cell): the cells go to the GPU, which makes,
          * predicts, compacts and evaluates their children (gpu_submit_pred); D <= 10 */
-        static int GPRED = -1; if(GPRED < 0){ const char *e = getenv("SINCQED_GPUPRED"); GPRED = !(e && !strcmp(e, "0")); }
-        int fastp = GPRED && USEGPU && last && PRED > 0 && VN > 0 && !DUMPF && HON <= 0 && PDIAG <= 0 && DIM <= 10;
-        if(fastp){ fastp = gpu_pred_upload(VS, VCAP, SYMON ? SYNG : 1, &SYG[0][0], MAXD);
-            if(C.next == 0) say("# %s: predictor on the GPU %s (2h table %.2f GB)\n", g->name, fastp ? "on" : "off: no room", VCAP*16e-9); }
+        int fastp = gpred_on() && USEGPU && last && PRED > 0 && VN > 0 && !DUMPF && HON <= 0 && PDIAG <= 0 && DIM <= 10;
+        if(VSDEV && !fastp){ fprintf(stderr, "sincqed: internal error: the predictor table is on the GPU only, but the GPU predictor is off\n"); exit(3); }
+        if(fastp){ int early = VSDEV;
+            if(!VSDEV){ fastp = gpu_pred_upload(VS, VCAP, SYMON ? SYNG : 1, &SYG[0][0], MAXD);
+                if(fastp && vsearly() && CKPT_EVERY <= 0){ free(VS); VS = NULL; VSDEV = 1; } }   /* the last level: the host copy is not used again */
+            if(C.next == 0) say("# %s: predictor on the GPU %s (2h table %.2f GB, %ld points, load %.2f%s)\n", g->name, fastp ? "on" : "off: no room",
+                                VCAP*16e-9, VN, VCAP ? (double)VN/VCAP : 0.0, VSDEV ? (early ? "; on the GPU since the top level, host copy freed" : "; host copy freed") : ""); }
         #define PREP(b_, c0_) do{ if(fastc || fastp) prepcells(b_, &C.cur, c0_, B); else prep(b_, &SC, &C.cur, c0_, B, last, st_, thr); }while(0)
         #define SUBMIT(s_, b_) do{ if(fastp) eval_gpu_submit_pred(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk, (b_)->te, st_, thr, PRED, ESOK); \
                                    else if(fastc) eval_gpu_submit_cells(s_, (b_)->n, (const int(*)[MAXD])(b_)->k, (b_)->sk, st_); \
