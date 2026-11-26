@@ -15,11 +15,45 @@ of the four-loop kernels does not compile (ptxas runs out of memory at 94 GB, al
 
     python3 tools/gpugen.py kernels-ext/g4/g4_101.c build/gpu/g4_101.cu
 """
-import re, sys
+import os, re, sys
+
+def merge_units(src, txt):
+    """A kernel split into compilation units (lbl4b.py: l4_b.c sums the point-function parts of
+    l4_bp<p><q>.c, FN(x) = l4_b_##x##_q, no graph entry in the parts) as one source in the usual
+    layout: FN(x) = x##_q, f_/pt_<name>, every function static.  Each part's functions get the suffix
+    _u<p><q> (the parts reuse node names); the part function itself becomes bp_c<p>_<q>, which
+    add_sqab keeps __noinline__ (one call each, but MBs of code)."""
+    m = re.search(r'^#define FN\(x\) (\w+)_##x##_q$', txt, re.M)
+    if not m: return txt
+    pre = m.group(1)
+    parts = list(dict.fromkeys(re.findall(r'^REAL FN\((bp\d\d)\)\(const REAL \*x, const REAL Vx, REAL \*ab\);$', txt, re.M)))   # declared in both halves
+    def qhalf(t):
+        i = t.index('#define FN(x) %s_##x##_q' % pre) + len('#define FN(x) %s_##x##_q' % pre)
+        return t[i:t.index('#undef REAL', i)]
+    main = qhalf(txt)
+    main = re.sub(r'^REAL FN\(bp\d\d\)\(const REAL \*x, const REAL Vx, REAL \*ab\);\n', '', main, flags=re.M)
+    for b in parts:
+        main = main.replace('FN(%s)(' % b, 'FN(bp_c%s_%s)(' % (b[2], b[3]))
+    main = main.replace('FN(f)(', 'FN(f_%s)(' % pre).replace('FN(pt)(', 'FN(pt_%s)(' % pre)
+    units = []
+    d = os.path.dirname(src)
+    for b in parts:
+        t = open(os.path.join(d, pre[:-1] + b + '.c')).read()   # l4_b -> l4_bp12.c
+        u = qhalf(t)
+        names = set(re.findall(r'^(?:static )?(?:REAL|void) FN\((\w+)\)\(', u, re.M))
+        for n in sorted(names, key=len, reverse=True):
+            new = 'bp_c%s_%s' % (b[2], b[3]) if n == b else '%s_u%s' % (n, b[2:])
+            u = re.sub(r'FN\(%s\)' % re.escape(n), 'FN(%s)' % new, u)
+        u = re.sub(r'^REAL FN\(', 'static REAL FN(', u, flags=re.M)
+        units.append(u)
+    pos = txt.index('#define REAL QREAL')
+    merged = txt[:pos] + '#define REAL QREAL\n#define FN(x) x##_q\n' + '\n'.join(units) + main + '#undef REAL\n#undef FN\n'
+    g = re.search(r'^const graph_t G_\w+=.*$', txt, re.M).group(0)
+    return merged + g + '\n'
 
 def qreal_half(src):
     """(name, D, body of the QREAL half, GL table lines)"""
-    txt = open(src).read()
+    txt = merge_units(src, open(src).read())
     m = re.search(r'^const graph_t G_(\w+)=\{"([^"]*)","[^"]*",(\d+),(\d+),', txt, re.M)
     name, D = m.group(1), int(m.group(4))
     i = txt.index('#define REAL QREAL')
