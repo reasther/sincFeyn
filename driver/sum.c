@@ -270,6 +270,21 @@ static inline long hslots64(u64_t *HK, long mask, u64_t y, long *cnt, int sh){
     }
 }
 static long hslot64(u64_t *HK, long mask, u64_t y, long *cnt){ return hslots64(HK, mask, y, cnt, 0); }
+/* the grow's boundary tables are sized to their contents (any capacity C, not a power of two): the home slot
+ * is the high word of mix(y)*C, probing is linear with wrap-around at C.  Membership answers are the same as
+ * with a power-of-two table, so results do not change; only the memory (C ~ n/BTLOAD) does. */
+static inline long bthome64(u64_t y, long C){ return (long)(((u128_t)(((y*0x9E3779B97F4A7C15ULL) >> 21) << 21)*(u64_t)C) >> 64); }
+static long hslotc64(u64_t *HK, long C, u64_t y, long *cnt){
+    long i = bthome64(y, C);
+    for(;;){
+        u64_t c = __atomic_load_n(&HK[i], __ATOMIC_RELAXED);
+        if(c == y) return i;
+        if(!c){ u64_t z = 0;
+            if(__atomic_compare_exchange_n(&HK[i], &z, y, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)){ __atomic_fetch_add(cnt, 1, __ATOMIC_RELAXED); return i; }
+            if(z == y) return i; }
+        if(++i == C) i = 0;
+    }
+}
 static long hfind64(const u64_t *HK, long mask, u64_t y){
     long i = (long)((y*0x9E3779B97F4A7C15ULL) >> 21) & mask;
     while(HK[i] != y) i = (i + 1) & mask;
@@ -300,6 +315,23 @@ static inline long hslots128(ks128_t *HK, long mask, u128_t y, long *cnt, int sh
     }
 }
 static long hslot128(ks128_t *HK, long mask, u128_t y, long *cnt){ return hslots128(HK, mask, y, cnt, 0); }
+static inline long bthome128(u128_t y, long C){ return (long)(((u128_t)((u64_t)khash128(y) << 21)*(u64_t)C) >> 64); }
+static long hslotc128(ks128_t *HK, long C, u128_t y, long *cnt){
+    u64_t hy = (u64_t)(y >> 64) | H128_OCC, ly = (u64_t)y;
+    long i = bthome128(y, C);
+    for(;;){
+        ks128_t *e = &HK[i];
+        u64_t c = __atomic_load_n(&e->h, __ATOMIC_ACQUIRE);
+        if(!c){ u64_t z = 0;
+            if(__atomic_compare_exchange_n(&e->h, &z, H128_BUSY, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)){
+                __atomic_store_n(&e->l, ly, __ATOMIC_RELAXED); __atomic_store_n(&e->h, hy, __ATOMIC_RELEASE);
+                __atomic_fetch_add(cnt, 1, __ATOMIC_RELAXED); return i; }
+            c = z; }
+        while(c == H128_BUSY) c = __atomic_load_n(&e->h, __ATOMIC_ACQUIRE);
+        if(c == hy && __atomic_load_n(&e->l, __ATOMIC_RELAXED) == ly) return i;
+        if(++i == C) i = 0;
+    }
+}
 static long hfind128(const ks128_t *HK, long mask, u128_t y){
     u64_t hy = (u64_t)(y >> 64) | H128_OCC, ly = (u64_t)y;
     long i = khash128(y) & mask;
@@ -331,6 +363,9 @@ static long BTB, BTPEAK, BTALL, BTUNS; static double BTBOUND; static int BTMARGI
 /* the grow's hash of evaluated points doubles when it would pass this fraction full (SINCQED_GROWLOAD,
  * default 0.7; was 0.5).  Higher saves memory at some probing cost; values do not depend on it */
 static double GROWLOAD = 0.7;
+/* fill of the grow's boundary tables, sized to their contents (SINCQED_BTLOAD, default 0.75; was a power of
+ * two below GROWLOAD, i.e. 0.35-0.7 full).  Higher saves memory at some probing cost; values do not depend on it */
+static double BTLOAD = 0.75;
 #define KT u64_t
 #define KS u64_t
 #define KTOP (1ULL << 63)
@@ -384,7 +419,8 @@ static int grow(int lev, double eps_rel, vec_t *keep, double *S, double *A, doub
         if((e = getenv("SINCQED_GROWBATCH"))) GROWBATCH = atoi(e);
         if((e = getenv("SINCQED_GROWSKIP"))) GROWSKIP = atoi(e);
         if((e = getenv("SINCQED_BTMARGIN"))) BTMARGIN = atoi(e);
-        if((e = getenv("SINCQED_GROWLOAD"))){ GROWLOAD = atof(e); if(!(GROWLOAD >= 0.3 && GROWLOAD <= 0.9)) GROWLOAD = 0.7; } }
+        if((e = getenv("SINCQED_GROWLOAD"))){ GROWLOAD = atof(e); if(!(GROWLOAD >= 0.3 && GROWLOAD <= 0.9)) GROWLOAD = 0.7; }
+        if((e = getenv("SINCQED_BTLOAD"))){ BTLOAD = atof(e); if(!(BTLOAD >= 0.3 && BTLOAD <= 0.95)) BTLOAD = 0.75; } }
     if(!key128() && grow64(lev, eps_rel, keep, S, A, e1, e2, drop, nev, nq, un)) return 1;
     return grow128(lev, eps_rel, keep, S, A, e1, e2, drop, nev, nq, un);
 }
