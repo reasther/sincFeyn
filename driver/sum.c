@@ -270,6 +270,24 @@ static inline long hslots64(u64_t *HK, long mask, u64_t y, long *cnt, int sh){
     }
 }
 static long hslot64(u64_t *HK, long mask, u64_t y, long *cnt){ return hslots64(HK, mask, y, cnt, 0); }
+/* bit fields of width w <= 128 in a zeroed u64 array padded with two spare words (the compressed boundary tables) */
+static inline u128_t getbits(const u64_t *B, u64_t o, int w){
+    u64_t i = o >> 6; int s = (int)(o & 63);
+    u128_t v = (((u128_t)B[i + 1] << 64) | B[i]) >> s;
+    if(s + w > 128) v |= (u128_t)B[i + 2] << (128 - s);
+    return w < 128 ? v & ((((u128_t)1) << w) - 1) : v;
+}
+static inline void putbits(u64_t *B, u64_t o, int w, u128_t v){
+    u64_t i = o >> 6; int s = (int)(o & 63);
+    B[i] |= (u64_t)(v << s);
+    if(s + w > 64) B[i + 1] |= (u64_t)(v >> (64 - s));
+    if(s > 0 && s + w > 128) B[i + 2] |= (u64_t)(v >> (128 - s));
+}
+/* compressed boundary tables (SINCQED_BTZ, default on): every frontier's boundary table but the newest is kept as
+ * its sorted keys in blocks of BZB, each block a full first key and fixed-width deltas */
+static int BTZ = 1;
+#define BZB 64
+static double TBZ; static long BZN, BZBYTES;     /* time compressing, points and bytes compressed (whole run) */
 /* the grow's boundary tables are sized to their contents (any capacity C, not a power of two): the home slot
  * is the high word of mix(y)*C, probing is linear with wrap-around at C.  Membership answers are the same as
  * with a power-of-two table, so results do not change; only the memory (C ~ n/BTLOAD) does. */
@@ -420,6 +438,7 @@ static int grow(int lev, double eps_rel, vec_t *keep, double *S, double *A, doub
         if((e = getenv("SINCQED_GROWSKIP"))) GROWSKIP = atoi(e);
         if((e = getenv("SINCQED_BTMARGIN"))) BTMARGIN = atoi(e);
         if((e = getenv("SINCQED_GROWLOAD"))){ GROWLOAD = atof(e); if(!(GROWLOAD >= 0.3 && GROWLOAD <= 0.9)) GROWLOAD = 0.7; }
+        if((e = getenv("SINCQED_BTZ"))) BTZ = atoi(e) != 0;
         if((e = getenv("SINCQED_BTLOAD"))){ BTLOAD = atof(e); if(!(BTLOAD >= 0.3 && BTLOAD <= 0.95)) BTLOAD = 0.75; } }
     if(!key128() && grow64(lev, eps_rel, keep, S, A, e1, e2, drop, nev, nq, un)) return 1;
     return grow128(lev, eps_rel, keep, S, A, e1, e2, drop, nev, nq, un);
@@ -722,6 +741,7 @@ res_t hsum(const graph_t *g, double h, int N, double eps, int top){
         }
         if(GROW && BTALL){
             say("# %s: grow boundary tables: peak %.2f GB live (%.2f GB if none were freed)\n", g->name, BTPEAK/1e9, BTALL/1e9);
+            if(BZN) say("# %s: boundary tables compressed (all but the newest frontier's): %ld points, %.2f bytes/point, %.1fs\n", g->name, BZN, (double)BZBYTES/BZN, TBZ);
             /* such a candidate may repeat a boundary point of a freed table: evaluated and summed twice, but it is
              * below the keep threshold, so not expanded, and adds less than the threshold: |error| < count*thr */
             if(BTUNS) say("# %s: %ld grow candidates fell below the freed boundary tables; any boundary point among them is summed twice, which moves the value by less than %.1e (bit-identical runs: SINCQED_KEEPBT=1)\n", g->name, BTUNS, g->weight*BTBOUND);

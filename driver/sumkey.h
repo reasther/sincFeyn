@@ -138,6 +138,84 @@ static inline int SFX(hhasc)(const KS *H, long C, KT y){
     while(!KEMPTY(H, q)){ if(KEQ(H, q, y)) return 1; if(++q == C) q = 0; }
     return 0;
 }
+/* a compressed boundary table: nb blocks of up to BZB sorted keys; block j is f[j], then c[j]-1 deltas of w[j]
+ * bits from bit 64*bo[j] of bits[] */
+typedef struct { KT *f; unsigned char *c, *w; u64_t *bo, *bits; long nb, n; size_t bytes; } SFX(cbt_t);
+static int SFX(kcmp)(const void *a, const void *b){ KT x = *(const KT*)a, y = *(const KT*)b; return x < y ? -1 : x > y; }
+static void SFX(cbt_free)(SFX(cbt_t) *z){ if(z){ free(z->f); free(z->c); free(z->w); free(z->bo); free(z->bits); free(z); } }
+/* the n keys of hash table H (capacity C), sorted and packed.  Keys are bucketed on their top 16 bits above the
+ * minimum and gathered a few buckets at a time (passes of <= n/16 keys), so the only extra memory is one pass's
+ * keys; within a bucket the order is sorted, so the result does not depend on the threads */
+static SFX(cbt_t) *SFX(cbt_build)(const KS *H, long C, long n){
+    if(n <= 0) return NULL;
+    int nt = omp_get_max_threads();
+    KT mn = 0, mx = 0; int have = 0;
+    #pragma omp parallel
+    { KT a = 0, b = 0; int h = 0;
+      #pragma omp for schedule(static)
+      for(long i = 0; i < C; i++) if(!KEMPTY(H, i)){ KT y = KGET(H, i); if(!h || y < a) a = y; if(!h || y > b) b = y; h = 1; }
+      #pragma omp critical
+      if(h){ if(!have || a < mn) mn = a; if(!have || b > mx) mx = b; have = 1; } }
+    KT rg = mx - mn; int nbits = rg ? KBITLEN(rg) : 0, sh = nbits > 16 ? nbits - 16 : 0;
+    enum { FB = 1 << 16 };
+    long *hc = (long*)calloc((size_t)nt*FB, sizeof(long)), *tot = (long*)calloc(FB + 1, sizeof(long));
+    #pragma omp parallel
+    { long *h = hc + (long)omp_get_thread_num()*FB;
+      #pragma omp for schedule(static)
+      for(long i = 0; i < C; i++) if(!KEMPTY(H, i)) h[(long)((KGET(H, i) - mn) >> sh)]++; }
+    for(long b = 0; b < FB; b++){ long x = 0; for(int t = 0; t < nt; t++) x += hc[(long)t*FB + b]; tot[b] = x; }
+    free(hc);
+    long pmax = n/16 > (1L << 22) ? n/16 : (1L << 22), bmax = n/BZB + FB + 2;
+    SFX(cbt_t) *z = (SFX(cbt_t)*)calloc(1, sizeof *z);
+    z->f = (KT*)malloc(bmax*sizeof(KT)); z->c = (unsigned char*)malloc(bmax); z->w = (unsigned char*)malloc(bmax);
+    z->bo = (u64_t*)malloc(bmax*sizeof(u64_t)); z->n = n;
+    long nw = 0, nb = 0, bufc = 0; KT *buf = NULL; long *off = (long*)malloc((FB + 1)*sizeof(long)), *cur = (long*)malloc(FB*sizeof(long));
+    for(long b0 = 0, b1; b0 < FB; b0 = b1){
+        long m = tot[b0]; b1 = b0 + 1;
+        while(b1 < FB && m + tot[b1] <= pmax) m += tot[b1++];
+        if(!m) continue;
+        if(m > bufc){ free(buf); bufc = m; buf = (KT*)malloc(bufc*sizeof(KT)); }
+        long o = 0; for(long b = b0; b < b1; b++){ off[b - b0] = o; cur[b - b0] = o; o += tot[b]; } off[b1 - b0] = o;
+        #pragma omp parallel for schedule(static)
+        for(long i = 0; i < C; i++) if(!KEMPTY(H, i)){
+            KT y = KGET(H, i); long b = (long)((y - mn) >> sh);
+            if(b >= b0 && b < b1) buf[__atomic_fetch_add(&cur[b - b0], 1, __ATOMIC_RELAXED)] = y; }
+        #pragma omp parallel for schedule(dynamic, 16)
+        for(long b = b0; b < b1; b++) if(tot[b] > 1) qsort(buf + off[b - b0], tot[b], sizeof(KT), SFX(kcmp));
+        long pb = (m + BZB - 1)/BZB;      /* this pass's blocks (a block does not cross passes) */
+        long w0 = nw;
+        for(long j = 0; j < pb; j++){
+            long i0 = j*BZB, i1 = i0 + BZB < m ? i0 + BZB : m; KT md = 0;
+            for(long i = i0 + 1; i < i1; i++){ KT d = buf[i] - buf[i - 1]; if(d > md) md = d; }
+            int w = md ? KBITLEN(md) : 0;
+            z->f[nb + j] = buf[i0]; z->c[nb + j] = (unsigned char)(i1 - i0); z->w[nb + j] = (unsigned char)w;
+            z->bo[nb + j] = nw; nw += ((long)w*(i1 - i0 - 1) + 63)/64;
+        }
+        z->bits = (u64_t*)realloc(z->bits, (nw + 2)*sizeof(u64_t)); memset(z->bits + w0, 0, (nw - w0 + 2)*sizeof(u64_t));
+        #pragma omp parallel for schedule(static)
+        for(long j = 0; j < pb; j++){
+            long i0 = j*BZB, i1 = i0 + BZB < m ? i0 + BZB : m; int w = z->w[nb + j]; u64_t o = 64*z->bo[nb + j];
+            for(long i = i0 + 1; i < i1; i++, o += w) putbits(z->bits, o, w, (u128_t)(buf[i] - buf[i - 1]));
+        }
+        nb += pb;
+    }
+    free(buf); free(off); free(cur); free(tot);
+    z->nb = nb;
+    z->f = (KT*)realloc(z->f, (nb ? nb : 1)*sizeof(KT)); z->c = (unsigned char*)realloc(z->c, nb ? nb : 1);
+    z->w = (unsigned char*)realloc(z->w, nb ? nb : 1); z->bo = (u64_t*)realloc(z->bo, (nb ? nb : 1)*sizeof(u64_t));
+    z->bytes = (size_t)nb*(sizeof(KT) + 2 + sizeof(u64_t)) + (size_t)(nw + 2)*sizeof(u64_t);
+    return z;
+}
+static int SFX(cbt_has)(const SFX(cbt_t) *z, KT y){
+    if(!z->nb || y < z->f[0]) return 0;
+    long lo = 0, hi = z->nb - 1;
+    while(lo < hi){ long mid = (lo + hi + 1) >> 1; if(z->f[mid] <= y) lo = mid; else hi = mid - 1; }
+    KT x = z->f[lo]; if(x == y) return 1;
+    int w = z->w[lo], c = z->c[lo]; u64_t o = 64*z->bo[lo];
+    if(!w) return 0;
+    for(int i = 1; i < c; i++, o += w){ x += (KT)getbits(z->bits, o, w); if(x == y) return 1; if(x > y) return 0; }
+    return 0;
+}
 /* is y in the table (unlike hfind, y may be absent) */
 static inline int SFX(hhas)(const KS *H, long mask, KT y){
     long q = KHASH(y) & mask;
@@ -172,7 +250,7 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
     long cap = 1 << 20; KS *HS = (KS*)aligned_alloc(64, 2*cap*sizeof(KS)); long nh = 0;
     memset(HS, 0, 2*cap*sizeof(KS));
     #define OW(q) (*(unsigned*)&HS[2*(q) + 1])
-    KS **BT = NULL; long *BM = NULL; int nbt = 0; long BTLO = 0; BTB = BTPEAK = BTALL = 0; BTUNS = 0;     /* boundary of frontier L: table BT[L], capacity BM[L] (NULL if none) */
+    KS **BT = NULL; long *BM = NULL, *BN = NULL; SFX(cbt_t) **CB = NULL; int nbt = 0; long BTLO = 0; BTB = BTPEAK = BTALL = 0; BTUNS = 0; BZN = BZBYTES = 0; TBZ = 0;     /* boundary of frontier L: table BT[L], capacity BM[L] (NULL if none) */
     vec_t pk = {0};
     int store = lev > 0;     /* top = 0: nothing refines the kept points, so only their |f| is kept (final threshold) */
     #define KEY(k) ({ KT _y = 1; for(int _i = 0; _i < DIM; _i++) _y = _y*W + (KT)((k)[_i]/st + K/st); _y; })
@@ -288,22 +366,7 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
           } }
         keep->n = kb + nk; free(cl); free(tc);
         double tb1 = wtime(); TGB[0] += tb1 - tb0;
-        { long nbd = fr.n - nk;
-          if(lay >= nbt){ nbt = 2*lay + 64; BT = (KS**)realloc(BT, nbt*sizeof(KS*)); BM = (long*)realloc(BM, nbt*sizeof(long)); }
-          BT[lay] = NULL; BM[lay] = 0;
-          if(nbd > 0){
-              long bc = (long)(nbd/BTLOAD) + 64;             /* sized to its contents (BTLOAD full), never rehashed */
-              KS *B = (KS*)calloc(bc, sizeof(KS)); long nb_ = 0; BT[lay] = B; BM[lay] = bc;
-              BTB += bc*(long)sizeof(KS); if(BTB > BTPEAK) BTPEAK = BTB; BTALL += bc*(long)sizeof(KS);
-              #pragma omp parallel for schedule(static) reduction(+:nb_)
-              for(long b = 0; b < (fr.n + 31)/32; b++){           /* blocks of 32: keys and prefetches first, then the inserts */
-                  KT yy[32]; int m = 0;
-                  for(long i = 32*b; i < fr.n && i < 32*b + 32; i++) if(!(fabs(v[i]) >= thr)){
-                      int k[MAXD]; ptget(&fr.p[i], k); yy[m] = KEY(k); __builtin_prefetch(&B[SFX(bthome)(yy[m], bc)], 1); m++; }
-                  for(int t = 0; t < m; t++) SFX(hslotc)(B, bc, yy[t], &nb_);
-              }
-          }
-          long want = 1 << 20; while(pk.n + fr.n > GROWLOAD*want) want *= 2;   /* this frontier's size as a guess at the next */
+        { long want = 1 << 20; while(pk.n + fr.n > GROWLOAD*want) want *= 2;   /* this frontier's size as a guess at the next */
           if(cap < want || cap > 4*want){ free(HS); cap = want; HS = (KS*)aligned_alloc(64, 2*cap*sizeof(KS)); }
           memset(HS, 0, 2*cap*sizeof(KS)); nh = 0;
           #pragma omp parallel for schedule(static) reduction(+:nh)
@@ -350,7 +413,7 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
                         KT y = sg > 0 ? y0 + P[d] : y0 - P[d]; long hy = KHASH(y);
                         int t = (j - j0)*2*DIM + c, n1 = abs(kk) > abs(k[d]) ? n + 1 : n - 1;
                         yy[t] = y; ny[t] = n1; ow[c] = 1;
-                        if(n1 < lay && BT[n1]) __builtin_prefetch(&BT[n1][SFX(bthome)(y, BM[n1])]);
+                        if(n1 < lay && BT[n1] && BM[n1]) __builtin_prefetch(&BT[n1][SFX(bthome)(y, BM[n1])]);
                         __builtin_prefetch(&HS[2*(hy & mask)], 1);
                     }
                 }
@@ -360,7 +423,7 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
                         if(!ow[c]) continue;
                         int t = (j - j0)*2*DIM + c, hit = 0; KT y = yy[t];
                         if(ny[t] < BTLO) nus++;          /* might repeat a boundary point in a freed table */
-                        for(int l = ny[t]; l < lay && !hit; l += 2) hit = BT[l] && SFX(hhasc)(BT[l], BM[l], y);
+                        for(int l = ny[t]; l < lay && !hit; l += 2) hit = BT[l] ? SFX(hhasc)(BT[l], BM[l], y) : CB[l] && SFX(cbt_has)(CB[l], y);
                         if(hit){ ow[c] = 0; continue; }     /* a boundary point of an earlier frontier */
                         unsigned cl = UINT32_MAX - 1 - (unsigned)((j - c0)*2*DIM + c);
                         long q = SFX(hslots)(HS, mask, y, &nh, 1); qq[c] = q;
@@ -403,6 +466,36 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
             nx.n += cnt[nt]; free(cnt);
         }
         TGB[2] += wtime() - tb2;
+        /* boundary tables: the newest (frontier lay-1, which nearly every inward candidate of the next frontier
+         * looks up) stays a hash; the one before it is compressed now that this frontier's claims are done; then
+         * this frontier's boundary becomes the new hash (no candidate of this frontier looks at it) */
+        { double tz0 = wtime(); long nbd = fr.n - nk;
+          if(lay >= nbt){ int o = nbt; nbt = 2*lay + 64; BT = (KS**)realloc(BT, nbt*sizeof(KS*)); BM = (long*)realloc(BM, nbt*sizeof(long));
+              BN = (long*)realloc(BN, nbt*sizeof(long)); CB = (SFX(cbt_t)**)realloc(CB, nbt*sizeof *CB);
+              for(int l = o; l < nbt; l++){ BT[l] = NULL; BM[l] = BN[l] = 0; CB[l] = NULL; } }
+          if(BTZ && lay >= 1 && BT[lay - 1]){
+              long l = lay - 1; CB[l] = SFX(cbt_build)(BT[l], BM[l], BN[l]);
+              BTB -= BM[l]*(long)sizeof(KS); free(BT[l]); BT[l] = NULL;
+              if(CB[l]){ BTB += (long)CB[l]->bytes; BTALL += (long)CB[l]->bytes; BZN += BN[l]; BZBYTES += (long)CB[l]->bytes; }
+          }
+          TBZ += wtime() - tz0;
+          BT[lay] = NULL; BM[lay] = BN[lay] = 0; CB[lay] = NULL;
+          if(nbd > 0){
+              long bc = (long)(nbd/BTLOAD) + 64;             /* sized to its contents (BTLOAD full), never rehashed */
+              KS *B = (KS*)calloc(bc, sizeof(KS)); long nb_ = 0; BT[lay] = B; BM[lay] = bc;
+              BTB += bc*(long)sizeof(KS); if(BTB > BTPEAK) BTPEAK = BTB; BTALL += bc*(long)sizeof(KS);
+              #pragma omp parallel for schedule(static) reduction(+:nb_)
+              for(long b = 0; b < (fr.n + 31)/32; b++){           /* blocks of 32: keys and prefetches first, then the inserts */
+                  KT yy[32]; int m = 0;
+                  for(long i = 32*b; i < fr.n && i < 32*b + 32; i++) if(!(fabs(v[i]) >= thr)){
+                      int k[MAXD]; ptget(&fr.p[i], k); yy[m] = KEY(k); __builtin_prefetch(&B[SFX(bthome)(yy[m], bc)], 1); m++; }
+                  for(int t = 0; t < m; t++) SFX(hslotc)(B, bc, yy[t], &nb_);
+              }
+              BN[lay] = nb_;
+          }
+          if(BTB > BTPEAK) BTPEAK = BTB;
+          TGB[1] += wtime() - tz0;
+        }
         if(nk > pk.cap){ pk.cap = nk + nk/2 + 1024; pk.p = (pt_t*)realloc(pk.p, pk.cap*sizeof(pt_t)); }
         #pragma omp parallel for schedule(static)
         for(long j = 0; j < nk; j++) pk.p[j] = fr.p[kj[j]];
@@ -417,7 +510,9 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
             #pragma omp parallel for schedule(static) reduction(min:mn)
             for(long i = 0; i < nx.n; i++){ long n = 0; for(int d = 0; d < DIM; d++) n += abs(nx.p[i].k[d]); n /= st; if(n < mn) mn = n; }
             mn -= BTMARGIN;                  /* the grow is nearly monotone in norm; a margin of frontiers kept anyway */
-            for(long l = BTLO; l < mn - 1 && l <= lay; l++) if(BT[l]){ BTB -= BM[l]*(long)sizeof(KS); free(BT[l]); BT[l] = NULL; }
+            for(long l = BTLO; l < mn - 1 && l <= lay; l++){
+                if(BT[l]){ BTB -= BM[l]*(long)sizeof(KS); free(BT[l]); BT[l] = NULL; }
+                if(CB[l]){ BTB -= (long)CB[l]->bytes; SFX(cbt_free)(CB[l]); CB[l] = NULL; } }
             if(mn - 1 > BTLO) BTLO = mn - 1 < lay + 1 ? mn - 1 : lay + 1;
         }
         free(v); free(nr); free(sk);
@@ -425,8 +520,8 @@ static int SFX(grow)(int lev, double eps_rel, vec_t *keep, double *S, double *A,
     }
     TGROW = wtime() - tw0; double tt0 = wtime();
     /* the grow's tables are not needed for the tiers: free them first (they would sit under the tier index and the predictor table) */
-    free(fr.p); free(nx.p); free(HS); for(int l = 0; l < lay && l < nbt; l++) free(BT[l]); free(BT); free(BM); free(pk.p); free(kj); free(own); free(qs);
-    fr.p = nx.p = pk.p = NULL; HS = NULL; BT = NULL; BM = NULL; kj = NULL; own = NULL; qs = NULL;
+    free(fr.p); free(nx.p); free(HS); for(int l = 0; l < nbt; l++){ free(BT[l]); SFX(cbt_free)(CB[l]); } free(BT); free(BM); free(BN); free(CB); free(pk.p); free(kj); free(own); free(qs);
+    fr.p = nx.p = pk.p = NULL; HS = NULL; BT = NULL; BM = NULL; BN = NULL; CB = NULL; kj = NULL; own = NULL; qs = NULL;
     BTBOUND = BTUNS*eps_rel*a*pw;     /* a repeated boundary point is below the threshold, so it adds < thr*pw (and is not expanded) */
     /* the running threshold was lower early on: re-apply the final one */
     { double thr = eps_rel*a; long m = 0;
