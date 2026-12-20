@@ -58,7 +58,7 @@ builds `bin/sincqed-gpu`, which evaluates the integrand on the GPU; see [docs/GP
 
 The four-loop group-V kernels (g4, 269 files), the four-loop light-by-light kernels (lbl4) and the
 five-loop kernels of the paper (g5, 11 files) are too large for the repository. They come as
-archives attached to the [v0.9.0 release](https://github.com/reasther/sincFeyn/releases/tag/v0.9.0)
+archives attached to the [v0.9.1 release](https://github.com/reasther/sincFeyn/releases/tag/v0.9.1)
 (with `SHA256SUMS`), which unpack into `kernels-ext/` (not tracked by git; the Makefile reads them
 there, `KEXT=DIR` to keep them elsewhere).
 
