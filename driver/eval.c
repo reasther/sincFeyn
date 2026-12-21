@@ -111,8 +111,9 @@ void eval_gpu_submit(int slot, long n, const int (*k)[MAXD], const unsigned char
 /* the double-double fallback for nodes FB[0..nf-1] of a batch, at coordinates KF[j]: results into out[FB[j]].
  * SIMD double-double (ddvk.h): FQV->w points per call, groups spread over the cores; else one at a time
  * (the fallback points are often clustered, so one point or group per thread at a time) */
+double TFALLB; long NFALLB;                     /* GPU path: host seconds in fallback() and its points (SINCQED_TIMING) */
 static void fallback(long nf, const long *FB, const int (*KF)[MAXD], double *out, long *nq, double *unres){
-    long q = 0, nd = 0; double u = 0;
+    long q = 0, nd = 0; double u = 0, t0 = nf ? wtime() : 0; NFALLB += nf;
 #ifdef SQ_DDV
     if(nf && FQV){
         int W = FQV->w; long ng = (nf + W - 1)/W;
@@ -134,6 +135,7 @@ static void fallback(long nf, const long *FB, const int (*KF)[MAXD], double *out
         out[FB[j]] = qvalue((double)vq, (double)abq, w, &u, &nd);
     }
     *nq += q; *unres += u; UNRESDROP += nd;
+    if(t0) TFALLB += wtime() - t0;
 }
 static long *FB, fcap; static int (*KF)[MAXD]; static long kfcap;
 static void fbgrow(long n){ if(n > fcap){ free(FB); fcap = n; FB = (long*)malloc(fcap*sizeof(long)); } }
@@ -191,6 +193,37 @@ void eval_gpu_finish_cells(int slot, long nc, const int (*cells)[MAXD], const un
         for(int d = 0; d < DIM; d++) KF[j][d] = cells[c][d] - (((b >> d) & 1) ? st : 0); }
     fallback(nf, FB, (const int(*)[MAXD])KF, out, nq, unres);
     ABMISS += miss;
+}
+/* the predictor on the GPU (gpu_submit_pred): the GPU picks, compacts and evaluates the children of nc cells;
+ * finish applies leafx()'s tests to the kept ones and the fallback, as eval_gpu_finish_cells.  out[i] is kept
+ * child i (index ix[i] = cell << D | b, tier te[i], orbit size mw[i]); returns their number. */
+void eval_gpu_submit_pred(int slot, long nc, const int (*cells)[MAXD], const unsigned char *skip, const unsigned char *tp,
+                          int st, double thr, double pred, int esok){
+    static unsigned char *Z; static long zc; const unsigned char *sk = skip;
+    if(ABCHECK){ if(nc > zc){ free(Z); zc = nc; Z = (unsigned char*)calloc(zc, 1); } sk = Z; }   /* all |.| sums on the GPU */
+    gpu_submit_pred(slot, nc, &cells[0][0], MAXD, sk, tp, st, thr, pred, esok);
+}
+long eval_gpu_finish_pred(int slot, const int (*cells)[MAXD], const unsigned char *skip, int st, double *out,
+                          const unsigned **ixp, const unsigned char **te, const unsigned char **mw, long *nskip, long *nq, double *unres){
+    const double *FW, *AW; long n; gpu_wait_pred(slot, &n, &FW, &AW, ixp, te, mw, nskip);
+    if(n <= 0) return 0;
+    const unsigned *ix = *ixp;
+    fbgrow(n);
+    long nf = 0, miss = 0;
+    #pragma omp parallel for schedule(static) reduction(+:miss)
+    for(long i = 0; i < n; i++){
+        double v = FW[i], abw = AW[i]; int sk = skip && skip[ix[i] >> DIM];
+        if(sk && !ABCHECK){ out[i] = isfinite(v) ? v : 0; continue; }
+        if(!(abw*16*DBL_EPSILON/DDSLACK <= ABSERR)){ if(sk) miss++; out[i] = NAN; }   /* as leafx() */
+        else out[i] = isfinite(v) ? v : 0;
+    }
+    for(long i = 0; i < n; i++) if(out[i] != out[i]) FB[nf++] = i;
+    kfgrow(nf);
+    for(long j = 0; j < nf; j++){ unsigned e = ix[FB[j]]; long c = e >> DIM, b = e & ((1u << DIM) - 1);
+        for(int d = 0; d < DIM; d++) KF[j][d] = cells[c][d] - (((b >> d) & 1) ? st : 0); }
+    fallback(nf, FB, (const int(*)[MAXD])KF, out, nq, unres);
+    ABMISS += miss;
+    return n;
 }
 void eval_batch_gpu(long n, const int (*k)[MAXD], const unsigned char *skip, unsigned char *near, double *out, long *nq, double *unres){
     const long CH = 1L << 22;

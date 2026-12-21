@@ -59,7 +59,7 @@ void uniq(vec_t *v){
 typedef struct { char magic[8], name[32]; double h, eps; int N, top, dim, k; } ckhead_t;
 
 static void head(ckhead_t *hd, const graph_t *g, double h, int N, double eps, int top){
-    memset(hd, 0, sizeof *hd); memcpy(hd->magic, MAXD == 12 ? "SQCK4" : "SQCK5", 6); snprintf(hd->name, sizeof hd->name, "%s", g->name);
+    memset(hd, 0, sizeof *hd); memcpy(hd->magic, MAXD == 12 ? "SQCK6" : "SQCK7", 6); snprintf(hd->name, sizeof hd->name, "%s", g->name);
     hd->h = h; hd->eps = eps; hd->N = N; hd->top = top; hd->dim = DIM; hd->k = K;
 }
 
@@ -111,7 +111,7 @@ int ckpt_load(const graph_t *g, double h, int N, double eps, int top, ckpt_t *c)
     if(ok){
         ok = fread(c->es, sizeof c->es, 1, f) == 1 && fread(c->cnt, sizeof c->cnt, 1, f) == 1 && fread(&c->esok, sizeof c->esok, 1, f) == 1
           && fread(&c->vsz, sizeof c->vsz, 1, f) == 1 && c->vsz == want_vsz && fread(&c->vcap, sizeof c->vcap, 1, f) == 1
-          && fread(&c->vn, sizeof c->vn, 1, f) == 1 && c->vcap >= 0 && (c->vcap & (c->vcap - 1)) == 0;
+          && fread(&c->vn, sizeof c->vn, 1, f) == 1 && c->vcap >= 0 && c->vn >= 0 && c->vn <= c->vcap;   /* any size (SQCK6) */
         if(ok && c->vcap){ c->vs = malloc((size_t)c->vcap*c->vsz); ok = c->vs && fread(c->vs, c->vsz, c->vcap, f) == (size_t)c->vcap; }
     }
     fclose(f);

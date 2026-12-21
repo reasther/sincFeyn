@@ -36,6 +36,9 @@
  * Values include the mirror graph (Volkov's convention) and are coefficients of (alpha/pi)^L.
  */
 #include "sq.h"
+#ifdef SQ_GPU
+#include "gpu.h"
+#endif
 
 static void run_graph(const graph_t *g, double h, int N, double eps, int top, double *tot, double *toterr, double *toterr2){
     CURNAME = g->name;
@@ -55,6 +58,13 @@ static void run_graph(const graph_t *g, double h, int N, double eps, int top, do
     const ref_t *r = findref(g->volkov);
     if(r) say("  ref %+.12f (%s) diff %+.2e", r->val, r->src, v - r->val);
     say("\n");
+#ifdef SQ_GPU
+    { extern double TFALLB; extern long NFALLB;
+      if(getenv("SINCQED_TIMING")) say("# %s timing: double-double fallback on the host %.1fs for %ld points (%.2f us/point)\n", g->name, TFALLB, NFALLB, NFALLB ? 1e6*TFALLB/NFALLB : 0.);
+      TFALLB = 0; NFALLB = 0;
+      double a, b, c; gpu_pred_timing(&a, &b, &c);
+      if(getenv("SINCQED_TIMING") && (a > 0 || b > 0)) say("# %s timing: GPU predictor: device selection+compaction %.1fs, evaluation %.1fs (stream time, the two slots overlap); host waiting for the selection %.1fs\n", g->name, a, b, c); }
+#endif
     say("# %s: fallback when eps*sum|terms| > %.1e per point (max of G2_ABSERR and SINCQED_ABREL*eps*Ref; SINCQED_DDSLACK %g)\n", g->name, ABSERR, DDSLACK);
     if(ABSKIP) say("# %s: %ld of %ld evaluations skipped the |.| sums (no fallback check)%s\n", g->name, ABSKIPPED, R.nev,
                    ABCHECK ? "" : "");
